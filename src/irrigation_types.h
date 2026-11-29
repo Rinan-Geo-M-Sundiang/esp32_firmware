@@ -53,7 +53,7 @@ struct EmergencyCapHistory {
 // cooldown -> re-trigger -> escalation -> lock cycle in a few minutes of
 // simulator time. DELETE this #define (and the #else branch stays as the
 // real values) before flashing to real hardware. ─────────────────────────
-#define TESTING_FAST_TIMERS
+
 
 #ifdef TESTING_FAST_TIMERS
   #define CAPPED_EMERGENCY_ROUTINE_COOLDOWN_MS (20UL * 1000UL)        // 20 sec — time before a zone can re-latch after 1 cap

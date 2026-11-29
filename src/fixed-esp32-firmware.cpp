@@ -55,7 +55,7 @@
 // GPIO 19 (the highland DHT22) — misting is a highland function, so the wiring
 // stays short. Spare clean outputs if you ever need another: 23, 22, 21.
 #define RELAY_PIN_MIST     18
-#define SOLENOID_PIN_MIST  33
+#define SOLENOID_PIN_MIST  21
 
 // Reservoir level sensors (JSN-SR04T). ECHO lines go through a 1k/2k divider (hardware).
 // GPIO 36 and 39 are input-only pins, which is what an ECHO line needs.
@@ -67,6 +67,7 @@
 // Are the JSN-SR04T sensors fitted? In a simulation build (SIMULATE_SENSORS 1) they are assumed NOT
 // fitted: the tanks read as simulated-full, so empty echo pins cannot lock the system.
 // Bench-testing real JSNs in a simulation build? Set this to 1. (LEVEL / WATER still work either way.)
+#define RES_SENSORS_CONNECTED 0
 #ifndef RES_SENSORS_CONNECTED
   #define RES_SENSORS_CONNECTED (!SIMULATE_SENSORS)
 #endif
