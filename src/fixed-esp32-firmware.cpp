@@ -20,7 +20,9 @@
 #include "rtdb_client.h"
 #include "config_types.h"      // FertSchedule / decideFertilizer (fertilizer only)
 #include "polled_config.h"
-#include "pump.h"               // fertilizer pumps only, as of this revision
+#include "pump.h"               // fertilizer and misting pumps
+#include "load.h"               // every pin write goes through Load (30 s ceiling)
+#include "manual_run.h"          // manual runs from the dashboard
 #include "firebase_uploader.h"
 #include "irrigation_types.h"
 #include "water_budget.h"
@@ -86,7 +88,6 @@ DHT dht3(DHT_PIN_3, DHT_TYPE);
 #define SENSOR_INTERVAL                5000UL
 #define UPLOAD_INTERVAL               10000UL
 #define CONFIG_POLL_INTERVAL          15000UL
-#define REMOTE_OVERRIDE_CHECK_INTERVAL 5000UL
 
 // ─── RTDB client ────────────────────────────────────────────────────────────
 RtdbClient rtdb(FIREBASE_DB_URL, FIREBASE_SECRET);
@@ -146,11 +147,14 @@ unsigned long highlandNormalCooldownUntilMs = 0;
 WaterBudget lowlandBudget;
 WaterBudget highlandBudget;
 
-// ⚠️ ASSUMPTION — RTDB paths for the dual-zone manual override. The doc
-// doesn't specify a schema for this revision; adjust to match your actual
-// dashboard control paths.
-bool remoteOverrideLowland  = false;
-bool remoteOverrideHighland = false;
+// Manual runs from the dashboard (control/relay_*, _seconds, _at) — see manual_run.h.
+ManualControl manual;
+
+// Irrigation outputs. Each pin is written only through its Load, which cuts any
+// run at 30 s. The shared water pump runs while either valve is on.
+Load loadWaterPump("WATER_PUMP",     RELAY_PIN);
+Load loadLowland  ("LOWLAND_VALVE",  SOLENOID_PIN_LOWLAND);
+Load loadHighland ("HIGHLAND_VALVE", SOLENOID_PIN_HIGHLAND);
 
 bool lastLoggedLowlandFault  = false;
 bool lastLoggedHighlandFault = false;
@@ -161,7 +165,6 @@ bool lastLoggedPump          = false;
 // ─── Runtime sensor state ───────────────────────────────────────────────────
 unsigned long lastSensorRead          = 0;
 unsigned long lastUpload              = 0;
-unsigned long lastRemoteOverrideCheck = 0;
 unsigned long lastReservoirRead        = 0;
 
 #define NUM_SENSOR_SETS 3
@@ -294,16 +297,16 @@ void handleSimSerial() {
     tok[1].toUpperCase();
     bool val = tok[2].toInt() != 0;
     if (tok[1] == "L") {
-      remoteOverrideLowland = val;
+      manual.force(R_LOWLAND, val, millis());
       Serial.printf("SIM: lowland override = %s\n", val ? "TRUE" : "FALSE");
     } else if (tok[1] == "H") {
-      remoteOverrideHighland = val;
+      manual.force(R_HIGHLAND, val, millis());
       Serial.printf("SIM: highland override = %s\n", val ? "TRUE" : "FALSE");
     } else if (tok[1] == "F") {
-      pumpFertilizer.overrideActive = val;
+      manual.force(R_FERT, val, millis());
       Serial.printf("SIM: fertilizer override = %s\n", val ? "TRUE" : "FALSE");
     } else if (tok[1] == "M") {
-      pumpMist.overrideActive = val;
+      manual.force(R_MIST, val, millis());
       Serial.printf("SIM: misting override = %s\n", val ? "TRUE" : "FALSE");
     } else {
       Serial.println("SIM: OVR target must be L, H, F or M");
@@ -363,83 +366,14 @@ void buildZoneReadings() {
   }
 }
 
-#if !SIMULATE_SENSORS
-// A manual override from the dashboard is TWO values (see the Firebase paths spec):
-//   control/relay_X          boolean — override on/off
-//   control/relay_X_off_at   epoch ms — deadline; the dashboard sets it when the
-//                            user picks a duration. Absent/0 = no timeout.
-// The dashboard turns the relay off at the deadline, but only while its tab is
-// open — so the ESP32 enforces the deadline itself. Active = flag true AND the
-// deadline has not passed. The deadline is only fetched while the flag is true
-// (no extra traffic when idle). Fails SAFE (override off) if the deadline cannot
-// be read, or if a deadline exists but the clock is not synced yet.
-bool remoteOverrideActive(const char* relayPath) {
-  if (!rtdb.getBool(relayPath)) return false;
-
-  char offAtPath[48];
-  snprintf(offAtPath, sizeof(offAtPath), "%s_off_at", relayPath);
-  String payload;
-  if (!rtdb.get(offAtPath, payload)) return false;
-
-  unsigned long long offAtMs = strtoull(payload.c_str(), nullptr, 10);  // "null" -> 0
-  if (offAtMs == 0ULL) return true;                                     // no deadline set
-
-  unsigned long long nowMs = firebaseEpochMs();
-  if (nowMs == 0ULL) return false;                                      // deadline but no clock
-  return nowMs < offAtMs;
-}
-#endif
-
-// Poll remote overrides asynchronously — decoupled from evaluateZone() cadence.
-void checkRemoteOverrideIfNeeded() {
-#if SIMULATE_SENSORS
-  // Overrides are set directly by "OVR L/H/F <0|1>" serial commands instead —
-  // no Firebase round-trip in simulation mode.
-  return;
-#else
-  if (millis() - lastRemoteOverrideCheck < REMOTE_OVERRIDE_CHECK_INTERVAL) return;
-  lastRemoteOverrideCheck = millis();
-
-  remoteOverrideLowland  = remoteOverrideActive("control/relay_lowland");
-  remoteOverrideHighland = remoteOverrideActive("control/relay_highland");
-
-  pumpFertilizer.overrideActive = remoteOverrideActive("control/relay_fert");
-  pumpMist.overrideActive       = remoteOverrideActive("control/relay_mist");
-#endif
-}
-
 // ─── updateIrrigation() — the finalized call site from the design doc ──────
 void updateIrrigation() {
-  // A cap-cleared override (evaluateZone() forcing manualOverride=false
-  // when the water cap hits) must stick. Only pull in a FRESH remote
-  // command if the remote flag actually changed since we last saw it —
-  // otherwise this line would blindly resurrect the override we just
-  // cleared, re-triggering the blip every loop.
-  //
-  // NOTE: the "last seen" baseline must NOT default to whatever
-  // remoteOverride* happens to hold on first call — if a command arrives
-  // before updateIrrigation() runs even once, that would be silently
-  // treated as "no change" and override would never activate. Use a
-  // separate "have we run yet" flag instead of trusting the initial
-  // value of the mirrored bool.
-  static bool firstRun              = true;
-  static bool lastSeenRemoteLowland;
-  static bool lastSeenRemoteHighland;
-
-  if (firstRun) {
-    lastSeenRemoteLowland  = !remoteOverrideLowland;  // force a mismatch
-    lastSeenRemoteHighland = !remoteOverrideHighland; // so tick 0 always syncs
-    firstRun = false;
-  }
-
-  if (remoteOverrideLowland != lastSeenRemoteLowland) {
-    lowlandState.manualOverride = remoteOverrideLowland;
-    lastSeenRemoteLowland       = remoteOverrideLowland;
-  }
-  if (remoteOverrideHighland != lastSeenRemoteHighland) {
-    highlandState.manualOverride = remoteOverrideHighland;
-    lastSeenRemoteHighland       = remoteOverrideHighland;
-  }
+  // A manual run is on while the unit's own timer for it is running (manual_run.h).
+  // evaluateZone() clears manualOverride when the cap, a lock or a low tank ends the
+  // run; the sync below records that, so the run is not restarted next tick and
+  // control/relay_X is written back to false.
+  lowlandState.manualOverride  = manual.run[R_LOWLAND].active;
+  highlandState.manualOverride = manual.run[R_HIGHLAND].active;
 
   float lowlandVpd  = computeVPD(lowlandReading.temperature,  lowlandReading.humidity);
   float highlandVpd = computeVPD(highlandReading.temperature, highlandReading.humidity);
@@ -451,31 +385,23 @@ void updateIrrigation() {
                highlandCause, highlandBudget, WATER_LIMIT_HIGHLAND,
                highlandCapHistory, highlandNormalCooldownUntilMs, waterReservoirSafe);
 
-  // If evaluateZone() just cleared the override (cap hit), sync the
-  // remote-mirrored flags too, so a subsequent unrelated remote poll
-  // doesn't re-diff against a stale "true" and resurrect it, and so the
-  // dashboard's own read-back reflects reality.
-  if (!lowlandState.manualOverride && lastSeenRemoteLowland) {
-    remoteOverrideLowland     = false;
-    lastSeenRemoteLowland     = false;
-  }
-  if (!highlandState.manualOverride && lastSeenRemoteHighland) {
-    remoteOverrideHighland    = false;
-    lastSeenRemoteHighland    = false;
-  }
+  manual.sync(R_LOWLAND,  lowlandState.manualOverride);
+  manual.sync(R_HIGHLAND, highlandState.manualOverride);
 
   logIfChanged(lowlandCapHistory.mechanicalLock,  lastLoggedLowlandFault,  "LOWLAND_FAULT");
   logIfChanged(highlandCapHistory.mechanicalLock, lastLoggedHighlandFault, "HIGHLAND_FAULT");
 
-  digitalWrite(SOLENOID_PIN_LOWLAND,  lowlandState.finalActive  ? LOW : HIGH);
-  digitalWrite(SOLENOID_PIN_HIGHLAND, highlandState.finalActive ? LOW : HIGH);
+  // The only pin writes for irrigation. Each Load cuts its run at 30 s.
+  bool lowlandOut  = loadLowland.drive(lowlandState.finalActive);
+  bool highlandOut = loadHighland.drive(highlandState.finalActive);
+  bool pumpOut     = loadWaterPump.drive(lowlandOut || highlandOut);
+  if (loadLowland.takeTrip())   Serial.println("LOWLAND_VALVE CUT at the 30 s limit");
+  if (loadHighland.takeTrip())  Serial.println("HIGHLAND_VALVE CUT at the 30 s limit");
+  if (loadWaterPump.takeTrip()) Serial.println("WATER_PUMP CUT at the 30 s limit");
 
-  bool pumpShouldRun = lowlandState.finalActive || highlandState.finalActive;
-  digitalWrite(RELAY_PIN, pumpShouldRun ? LOW : HIGH);
-
-  logIfChanged(lowlandState.finalActive,  lastLoggedLowland,  "LOWLAND");
-  logIfChanged(highlandState.finalActive, lastLoggedHighland, "HIGHLAND");
-  logIfChanged(pumpShouldRun,             lastLoggedPump,     "PUMP");
+  logIfChanged(lowlandOut,  lastLoggedLowland,  "LOWLAND");
+  logIfChanged(highlandOut, lastLoggedHighland, "HIGHLAND");
+  logIfChanged(pumpOut,     lastLoggedPump,     "PUMP");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -484,12 +410,9 @@ void setup() {
   delay(300);
   Serial.println("\n=== Guarden booting ===");
 
-  pinMode(RELAY_PIN,             OUTPUT);
-  pinMode(SOLENOID_PIN_LOWLAND,  OUTPUT);
-  pinMode(SOLENOID_PIN_HIGHLAND, OUTPUT);
-  digitalWrite(RELAY_PIN,             HIGH); // closed on boot
-  digitalWrite(SOLENOID_PIN_LOWLAND,  HIGH);
-  digitalWrite(SOLENOID_PIN_HIGHLAND, HIGH);
+  loadWaterPump.begin();   // all outputs off on boot
+  loadLowland.begin();
+  loadHighland.begin();
 
   pumpFertilizer.begin();
   pumpMist.begin();
@@ -541,16 +464,15 @@ void setup() {
     mistCfg.forceFetch();
     mistingCtrl.setConfig(mistCfg.value());
 
-    Serial.printf("BOOT FERT SCHEDULE  %02d:%02d-%02d:%02d\n",
+    Serial.printf("BOOT FERT SCHEDULE  %02d:%02d, %d s (0 = old end-time schedule)\n",
                   fertScheduleCfg.value().startHour, fertScheduleCfg.value().startMinute,
-                  fertScheduleCfg.value().endHour,   fertScheduleCfg.value().endMinute);
+                  fertScheduleCfg.value().durationSec);
   } else {
     Serial.println("WiFi timeout — using default fert schedule, NTP unavailable");
   }
 
   lastSensorRead          = millis();
   lastUpload              = millis();
-  lastRemoteOverrideCheck = millis();
   lastReservoirRead       = millis();
 }
 
@@ -596,8 +518,9 @@ void loop() {
     readReservoirs();
   }
 
-  // 3. Poll manual overrides asynchronously (every 5s).
-  checkRemoteOverrideIfNeeded();
+  // 3. End any manual run whose own timer is up, BEFORE the outputs are driven.
+  //    (The dashboard is polled at the end of the pass, after the pins are set.)
+  manual.tick(millis());
 
   // 4. Drive irrigation (dual-zone, finalized logic) every loop, ~100ms.
   updateIrrigation();
@@ -611,13 +534,39 @@ void loop() {
   static bool lastLoggedFertLock = false;
   logIfChanged(fertLocked, lastLoggedFertLock, "FERT_LOCKOUT");
 
+  pumpFertilizer.overrideActive = manual.run[R_FERT].active;
+  pumpMist.overrideActive       = manual.run[R_MIST].active;
+
   time_t now; time(&now);
   bool fertAuto = decideFertilizer(fertScheduleCfg.value(), now) && !fertLocked;
   if (fertLocked) pumpFertilizer.overrideActive = false;
-  pumpFertilizer.update(fertAuto);
+  // Time left in each kind of run, for the pump's own cut-off timer.
+  unsigned long schedLeftMs = fertScheduleLeftMs(fertScheduleCfg.value(), now);
+  unsigned long manualLeftMs = 0;
+  if (manual.run[R_FERT].active) {
+    unsigned long ran = millis() - manual.run[R_FERT].startMs;
+    manualLeftMs = ran < manual.run[R_FERT].durMs ? manual.run[R_FERT].durMs - ran : 1;
+  }
+  pumpFertilizer.update(fertAuto, schedLeftMs, manualLeftMs);
 
   // 5b. Drive the misting pump every loop (highland sensor, water-safe lock).
   mistingCtrl.update(pumpMist, highlandReading, waterReservoirSafe);
+  manual.sync(R_FERT, pumpFertilizer.overrideActive);   // a lock or low tank ended the run
+  manual.sync(R_MIST, pumpMist.overrideActive);
+
+  // 5c. Dashboard commands: one GET of `control`, then write relay_X back to false
+  //     for runs that ended. Last on purpose: every pin is already set for this pass.
+#if !SIMULATE_SENSORS
+  {
+    bool blocked[R_COUNT] = {
+      !waterReservoirSafe || lowlandCapHistory.mechanicalLock  || !lowlandReading.valid,
+      !waterReservoirSafe || highlandCapHistory.mechanicalLock || !highlandReading.valid,
+      fertLocked,
+      !waterReservoirSafe
+    };
+    manual.service(rtdb, millis(), firebaseEpochMs(), blocked);
+  }
+#endif
 
   // 6. Push to Firebase (every 10s).
   if (millis() - lastUpload >= UPLOAD_INTERVAL) {

@@ -13,11 +13,11 @@
 // schedule.
 #pragma once
 #include <Arduino.h>
+#include "load.h"
 
 struct Pump {
   const char* name;
-  int  relayPin;
-  int  solenoidPin;      // active-low, mirrors relayPin: LOW = open/on, HIGH = closed/off
+  Load load;             // active-low pin(s): LOW = on. Enforces the 30 s ceiling.
   bool overrideActive = false;
   bool isOn           = false;
 
@@ -26,18 +26,14 @@ struct Pump {
   // Pump p = { "name", pin, pin } (brace-init) no longer compiles without
   // this. Keeps the same call-site syntax you already have in main.ino.
   Pump(const char* n, int relay, int solenoid)
-    : name(n), relayPin(relay), solenoidPin(solenoid) {}
+    : name(n), load(n, relay, solenoid) {}
 
-  void begin() {
-    pinMode(relayPin,    OUTPUT);
-    pinMode(solenoidPin, OUTPUT);
-    digitalWrite(relayPin,    HIGH); // closed on boot
-    digitalWrite(solenoidPin, HIGH);
-  }
+  void begin() { load.begin(); }   // pins off on boot
 
   // `autoDecision` = what auto mode wants right now (from decideIrrigation()
   // or decideFertPump()). Override, when active, always wins.
-  void update(bool autoDecision) {
+  // `autoLeftMs` / `overrideLeftMs` = time left in that run (0 = only the 30 s ceiling).
+  void update(bool autoDecision, unsigned long autoLeftMs = 0, unsigned long overrideLeftMs = 0) {
     if (overrideActive != _lastLoggedOverride) {
       if (overrideActive) Serial.printf("%s ON  (dashboard override)\n", name);
       _lastLoggedOverride = overrideActive;
@@ -45,16 +41,17 @@ struct Pump {
 
     bool desired = overrideActive ? true : autoDecision;
 
-    digitalWrite(relayPin,    desired ? LOW : HIGH);
-    digitalWrite(solenoidPin, desired ? LOW : HIGH);
+    // The only place the pins are written. Returns false once the 30 s ceiling cuts the run.
+    bool on = load.drive(desired, overrideActive ? overrideLeftMs : autoLeftMs);
+    if (load.takeTrip()) Serial.printf("%s CUT by the run timer\n", name);
 
-    if (desired != _lastLoggedOn) {
-      Serial.printf("%s %s  (%s)\n", name, desired ? "ON" : "OFF",
+    if (on != _lastLoggedOn) {
+      Serial.printf("%s %s  (%s)\n", name, on ? "ON" : "OFF",
                     overrideActive ? "override" : "auto");
-      _lastLoggedOn = desired;
+      _lastLoggedOn = on;
     }
 
-    isOn = desired;
+    isOn = on;
   }
 
 private:

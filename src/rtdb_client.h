@@ -17,6 +17,7 @@
 #include <HTTPClient.h>
 
 #define RTDB_MAX_SYSTEM_ID_LEN 32
+#define RTDB_TIMEOUT_MS        3000   // per request; load.h cuts pumps at 30 s regardless
 
 class RtdbClient {
 public:
@@ -144,6 +145,8 @@ private:
       Serial.printf("RTDB_ERR begin -> %s\n", fullPath);
       return false;
     }
+    http.setConnectTimeout(RTDB_TIMEOUT_MS);   // a dead link must not stall loop()
+    http.setTimeout(RTDB_TIMEOUT_MS);
 
     int code = http.GET();
     out = http.getString();
@@ -174,6 +177,8 @@ private:
       Serial.printf("RTDB_ERR begin -> %s\n", fullPath);
       return false;
     }
+    http.setConnectTimeout(RTDB_TIMEOUT_MS);   // a dead link must not stall loop()
+    http.setTimeout(RTDB_TIMEOUT_MS);
 
     http.addHeader(F("Content-Type"), F("application/json"));
     int code = http.PUT((uint8_t*)jsonBody, strlen(jsonBody));

@@ -18,8 +18,9 @@
   #define WATER_LIMIT_HIGHLAND 0.20f  // caps after ~6s
 #else
   #define FLOW_RATE_LPM        2.0f  // ⚠️ placeholder — verify against real emitter flow rate (L/min)
-  #define WATER_LIMIT_LOWLAND  3.0f  // ⚠️ placeholder — liters per session, needs field test
-  #define WATER_LIMIT_HIGHLAND 2.0f  // ⚠️ placeholder — liters per session, needs field test
+  // The cap is a 30 s timer (no flow sensor): 0.5 minute at FLOW_RATE_LPM. load.h also cuts at 30 s.
+  #define WATER_LIMIT_LOWLAND  (FLOW_RATE_LPM * 0.5f)
+  #define WATER_LIMIT_HIGHLAND (FLOW_RATE_LPM * 0.5f)
 #endif
 
 struct WaterBudget {
