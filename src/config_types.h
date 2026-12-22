@@ -69,11 +69,14 @@ struct FertSchedule {
   int  endHour;
   int  endMinute;
   bool days[7]; // tm_wday order: Sun..Sat
+  int  durationSec; // 10 to 30; 0 = older saved schedule that has an end time
 };
 
 #ifdef ARDUINO
 inline FertSchedule fetchFertSchedule(RtdbClient& client) {
   FertSchedule defaults = { 6, 0, 6, 15, { false, true, false, true, false, true, false } };
+
+  static FertSchedule lastGood = defaults;
 
   String payload;
   if (!client.get("config/fert_schedule", payload)) return defaults;
@@ -95,6 +98,13 @@ inline FertSchedule fetchFertSchedule(RtdbClient& client) {
   result.days[5] = JsonField::asBool(payload, "fri", defaults.days[5]);
   result.days[6] = JsonField::asBool(payload, "sat", defaults.days[6]);
 
+  // A stored run length outside 10..30 is ignored: keep the last good schedule.
+  if (JsonField::rawValue(payload, "durationSec").length() > 0) {
+    result.durationSec = JsonField::asInt(payload, "durationSec", 0);
+    if (result.durationSec < 10 || result.durationSec > 30) return lastGood;
+  }
+
+  lastGood = result;
   return result;
 }
 
@@ -128,10 +138,26 @@ inline bool isFertScheduleActiveNow(const FertSchedule& s, time_t now) {
   int startMinutes = s.startHour * 60 + s.startMinute;
   int endMinutes   = s.endHour   * 60 + s.endMinute;
 
+  // Timed run: from the start time for durationSec seconds.
+  if (s.durationSec > 0) {
+    int elapsed = nowMinutes * 60 + timeinfo.tm_sec - startMinutes * 60;
+    return elapsed >= 0 && elapsed < s.durationSec;
+  }
+
   if (startMinutes <= endMinutes) {
     return nowMinutes >= startMinutes && nowMinutes < endMinutes;
   }
   return nowMinutes >= startMinutes || nowMinutes < endMinutes; // crosses midnight
+}
+
+// Time left in the current timed run, so the pump's hardware timer can end it
+// even while loop() is blocked. 0 = not in a timed run.
+inline unsigned long fertScheduleLeftMs(const FertSchedule& s, time_t now) {
+  if (s.durationSec <= 0 || !isFertScheduleActiveNow(s, now)) return 0;
+  struct tm t;
+  localtime_r(&now, &t);
+  int elapsed = (t.tm_hour - s.startHour) * 3600 + (t.tm_min - s.startMinute) * 60 + t.tm_sec;
+  return (unsigned long)(s.durationSec - elapsed) * 1000UL;
 }
 
 // Production convenience — reads the real clock, delegates to the pure
