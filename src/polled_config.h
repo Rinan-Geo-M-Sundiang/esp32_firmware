@@ -34,6 +34,7 @@ public:
 
     if (!_bootLoaded || remoteTs != _lastKnownTs) {
       _value = _fetchFn(_client);
+      if (!_client.lastGetOk()) return false;  // fetch failed: keep the last good value, retry next poll
       if (remoteTs != 0) _lastKnownTs = remoteTs;
       _bootLoaded = true;
       return true;
@@ -45,6 +46,7 @@ public:
   // hardcoded defaults for the first `intervalMs` if WiFi is already up.
   void forceFetch() {
     _value = _fetchFn(_client);
+    if (!_client.lastGetOk()) return;          // failed: poll() retries
     _lastKnownTs = _client.getTimestamp(_updatedPath);
     _bootLoaded = true;
   }

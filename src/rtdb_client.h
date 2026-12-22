@@ -46,9 +46,14 @@ public:
   // Returns false on no systemId, no-WiFi, connect failure, or non-200.
   bool get(const char* path, String& out) {
     char full[160];
-    if (!_scopedPath(path, full, sizeof(full))) return false;
-    return _getAt(full, out);
+    if (!_scopedPath(path, full, sizeof(full))) { _lastGetOk = false; return false; }
+    _lastGetOk = _getAt(full, out);
+    return _lastGetOk;
   }
+
+  // Did the most recent get() succeed? PolledConfig uses it to tell a failed
+  // fetch (retry) from a value that was fetched but rejected (keep last good).
+  bool lastGetOk() const { return _lastGetOk; }
 
   // PUT /systems/<systemId>/<path>.json with a raw JSON body (object, number, or quoted string).
   bool put(const char* path, const char* jsonBody) {
@@ -83,6 +88,7 @@ private:
   const char* _dbUrl;
   const char* _secret;
   char        _systemId[RTDB_MAX_SYSTEM_ID_LEN + 1];
+  bool        _lastGetOk = false;
 
   // "systems/<systemId>/<path>" — false if the systemId is unknown or it does not fit.
   bool _scopedPath(const char* path, char* out, size_t outSize) const {

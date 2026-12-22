@@ -33,13 +33,17 @@ struct ZoneState {
   bool sensorFault    = false;
 };
 
-// Q2 fix: escalation memory (6-hr window) and routine cooldown (30-min
-// re-latch delay) are separate fields — a cooldown reset can no longer
-// silently erase the escalation window it's meant to feed.
+// Old mechanical lock (2nd capped Emergency pulse in 6 h); the failure check replaces it.
 struct EmergencyCapHistory {
   unsigned long escalationWindowStartMs = 0;  // 0 = no event pending in the 6-hr window
-  unsigned long cooldownUntilMs         = 0;  // 0 = not in cooldown
   bool          mechanicalLock          = false; // true = locked, dashboard-clear required
+};
+
+// Rest after an auto irrigation pulse (core 2). RAM only: a reboot ends it.
+struct ZoneRest {
+  unsigned long   startMs = 0;
+  unsigned long   ms      = 0;     // 0 = not resting
+  IrrigationCause after   = NONE;  // cause of the pulse that started it
 };
 
 // RETIRED — evaluateZone() no longer reads this; each zone now carries its
@@ -48,21 +52,16 @@ struct EmergencyCapHistory {
 // twice; do not add new reads of this macro.
 #define VPD_START_GATE 0.6f  // kPa — former shared gate, both crops
 
-// ── TESTING_FAST_TIMERS: shrinks all cooldown/escalation/cap timers to
-// seconds instead of minutes/hours so you can watch a full cap ->
-// cooldown -> re-trigger -> escalation -> lock cycle in a few minutes of
-// simulator time. DELETE this #define (and the #else branch stays as the
-// real values) before flashing to real hardware. ─────────────────────────
-
-
+// ── TESTING_FAST_TIMERS: shrinks the rests and the lock window to seconds for
+// simulator testing. Do not define it on real hardware. ──────────────────────
 #ifdef TESTING_FAST_TIMERS
-  #define CAPPED_EMERGENCY_ROUTINE_COOLDOWN_MS (20UL * 1000UL)        // 20 sec — time before a zone can re-latch after 1 cap
-  #define CAPPED_EMERGENCY_REPEAT_WINDOW_MS    (2UL * 60UL * 1000UL)  // 2 min — escalation memory
-  #define CAPPED_NORMAL_COOLDOWN_MS            (15UL * 1000UL)        // 15 sec
+  #define REST_EMERGENCY_MS                 (20UL * 1000UL)
+  #define REST_NORMAL_MS                    (15UL * 1000UL)
+  #define CAPPED_EMERGENCY_REPEAT_WINDOW_MS (2UL * 60UL * 1000UL)
 #else
-  #define CAPPED_EMERGENCY_ROUTINE_COOLDOWN_MS (30UL * 60UL * 1000UL)       // 30 min before re-latch after a 1st cap
-  #define CAPPED_EMERGENCY_REPEAT_WINDOW_MS    (6UL  * 60UL * 60UL * 1000UL) // 6 hr — escalation memory span
-  #define CAPPED_NORMAL_COOLDOWN_MS            (10UL * 60UL * 1000UL)       // 10 min
+  #define REST_EMERGENCY_MS                 (30UL * 60UL * 1000UL)
+  #define REST_NORMAL_MS                    (10UL * 60UL * 1000UL)
+  #define CAPPED_EMERGENCY_REPEAT_WINDOW_MS (6UL * 60UL * 60UL * 1000UL)
 #endif
 
 // ── Finalized per-crop thresholds (lowland = tomato + eggplant, shared
@@ -77,18 +76,17 @@ static ZoneThresholds highlandThresh = { 75.0f, 70.0f, 80.0f, VPD_START_GATE };
 // not name a type"). Putting the parsing code next to the type it parses
 // into avoids relying on include order at all.
 
-// Pure — parses a flat JSON payload into ZoneThresholds. Missing or
-// malformed individual fields fall back to the corresponding field of
-// `defaults`; a malformed/empty payload falls back to `defaults` entirely.
-// No Arduino/network dependency — testable off-device.
+// Pure — reads a flat JSON payload. Missing fields come from `lastGood`. If any
+// field is not a number in range, or the levels are out of order
+// (smEmergency <= smNormal < smStop), the whole set is ignored.
 inline ZoneThresholds parseZoneThresholds(const String& payload,
-                                           const ZoneThresholds& defaults) {
-  ZoneThresholds result = defaults;
-  result.smNormal    = JsonField::asFloat(payload, "smNormal",    defaults.smNormal);
-  result.smEmergency = JsonField::asFloat(payload, "smEmergency", defaults.smEmergency);
-  result.smStop      = JsonField::asFloat(payload, "smStop",      defaults.smStop);
-  result.vpdGate      = JsonField::asFloat(payload, "vpdGate",     defaults.vpdGate);
-  return result;
+                                           const ZoneThresholds& lastGood) {
+  ZoneThresholds r = lastGood;
+  bool ok = JsonField::readRange(payload, "smNormal",    20.0f, 90.0f, r.smNormal)
+         && JsonField::readRange(payload, "smEmergency", 20.0f, 90.0f, r.smEmergency)
+         && JsonField::readRange(payload, "smStop",      20.0f, 90.0f, r.smStop)
+         && JsonField::readRange(payload, "vpdGate",      0.1f,  3.0f, r.vpdGate);
+  return ok && r.smEmergency <= r.smNormal && r.smNormal < r.smStop ? r : lastGood;
 }
 
 #ifdef ARDUINO
