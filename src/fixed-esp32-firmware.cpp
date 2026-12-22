@@ -69,7 +69,7 @@
 // Are the JSN-SR04T sensors fitted? In a simulation build (SIMULATE_SENSORS 1) they are assumed NOT
 // fitted: the tanks read as simulated-full, so empty echo pins cannot lock the system.
 // Bench-testing real JSNs in a simulation build? Set this to 1. (LEVEL / WATER still work either way.)
-#define RES_SENSORS_CONNECTED 0
+#define RES_SENSORS_CONNECTED 1
 #ifndef RES_SENSORS_CONNECTED
   #define RES_SENSORS_CONNECTED (!SIMULATE_SENSORS)
 #endif

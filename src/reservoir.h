@@ -6,19 +6,19 @@
 #include "firebase_uploader.h"   // firebaseEpochMs()
 #include "json_field.h"
 
-// Tank distances are PLACEHOLDERS — edit, or override at compile time.
-// Keep FULL at 25 cm or more: the JSN-SR04T cannot measure close to its face.
+// Measured tank distances, sensor face to water (override at compile time if remounted).
+// Anything under 20 cm (RES_MIN_CM) is a bad read: the JSN-SR04T cannot measure close to its face.
 #ifndef RES_WATER_EMPTY_CM
-#define RES_WATER_EMPTY_CM 100.0f
+#define RES_WATER_EMPTY_CM 66.0f
 #endif
 #ifndef RES_WATER_FULL_CM
-#define RES_WATER_FULL_CM   25.0f
+#define RES_WATER_FULL_CM   30.0f
 #endif
 #ifndef RES_FERT_EMPTY_CM
-#define RES_FERT_EMPTY_CM  100.0f
+#define RES_FERT_EMPTY_CM  53.0f
 #endif
 #ifndef RES_FERT_FULL_CM
-#define RES_FERT_FULL_CM    25.0f
+#define RES_FERT_FULL_CM    23.0f
 #endif
 
 // Serial print of every tank read (bench testing). Set to 0 to silence.
@@ -184,21 +184,25 @@ inline void reservoirService(RtdbClient& c, Reservoir& a, Reservoir& b) {
     const char* msg = !r->notifyFault ? r->message
                     : (r->name[0] == 'w' ? "Water reservoir sensor is not reading"
                                          : "Fertilizer reservoir sensor is not reading");
-    snprintf(path, sizeof(path), "notifications/reservoir_low_%s_%llu", r->name, r->notifyMs);
+    const char* type = r->notifyFault ? "reservoir_sensor" : "reservoir_low";
+    snprintf(path, sizeof(path), "notifications/%s_%s_%llu", type, r->name, r->notifyMs);
     snprintf(body, sizeof(body),
-             "{\"type\":\"reservoir_low\",\"source\":\"%s\",\"message\":\"%s\",\"createdAt\":%llu}",
-             r->name, msg, r->notifyMs);
+             "{\"type\":\"%s\",\"source\":\"%s\",\"message\":\"%s\",\"createdAt\":%llu}",
+             type, r->name, msg, r->notifyMs);
     if (c.put(path, body)) r->notifyPending = false;
     return;
   }
 
   for (Reservoir* r : t) {                                // level, every 10 s at most
-    if (!r->haveGood || r->goodAtMs == 0ULL || !reservoirDue(r->pushedOnce, r->lastPushMs)) continue;
+    bool sensorOk = r->badReads < RES_BAD_READS_MAX;
+    if ((sensorOk && (!r->haveGood || r->goodAtMs == 0ULL)) || !reservoirDue(r->pushedOnce, r->lastPushMs)) continue;
     r->pushedOnce = true; r->lastPushMs = millis();
-    char path[40], body[96];
+    char path[40], body[128], level[24] = "";
     snprintf(path, sizeof(path), "reservoirs/%s", r->name);
-    snprintf(body, sizeof(body), "{\"level\":%.1f,\"low\":%s,\"updatedAt\":%llu}",
-             r->level, r->safe ? "false" : "true", r->goodAtMs);
+    if (r->haveGood) snprintf(level, sizeof(level), "\"level\":%.1f,", r->level);   // last good level
+    snprintf(body, sizeof(body), "{%s\"low\":%s,\"sensorOk\":%s,\"updatedAt\":%llu}",
+             level, r->safe ? "false" : "true", sensorOk ? "true" : "false",
+             r->goodAtMs ? r->goodAtMs : now);
     c.put(path, body);
     return;
   }
