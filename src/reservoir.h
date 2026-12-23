@@ -74,6 +74,8 @@ struct Reservoir {
   float level = 0;
   unsigned long long goodAtMs = 0;   // epoch ms of the last good read (0 = no clock then)
 
+  bool lockedByReads = false;    // locked by failed reads (not by level); one notification per lock
+  bool notifyFault = false;      // the pending notification is for failed reads, not a low level
   bool notifyPending = false; unsigned long long notifyMs = 0;
   bool notifyTried = false;   unsigned long lastNotifyTryMs = 0;
   bool pushedOnce = false;    unsigned long lastPushMs = 0;
@@ -123,15 +125,22 @@ struct Reservoir {
   void apply(float pct) {
     if (pct < 0) {
       if (badReads < 255) badReads++;
-      if (badReads >= RES_BAD_READS_MAX) safe = false;   // keep the last good level
+      if (badReads >= RES_BAD_READS_MAX) {                // keep the last good level
+        if (safe && !lockedByReads) {                    // new lock from failed reads: one notification
+          lockedByReads = true;
+          notifyFault = true; notifyPending = true; notifyTried = false; notifyMs = firebaseEpochMs();
+        }
+        safe = false;
+      }
       return;
     }
     badReads = 0;
+    lockedByReads = false;
     level = pct; haveGood = true; goodAtMs = firebaseEpochMs();
     if (pct <= lowPct) {
       safe = false;
       if (!lowByLevel) {                                  // new low event: one notification
-        lowByLevel = true; notifyPending = true; notifyTried = false; notifyMs = firebaseEpochMs();
+        lowByLevel = true; notifyFault = false; notifyPending = true; notifyTried = false; notifyMs = firebaseEpochMs();
       }
     } else if (pct >= lowPct + RES_UNLOCK_GAP_PCT) {
       safe = true; lowByLevel = false; notifyPending = false;   // recovered: drop an unsent notification
@@ -172,10 +181,13 @@ inline void reservoirService(RtdbClient& c, Reservoir& a, Reservoir& b) {
     r->notifyTried = true; r->lastNotifyTryMs = millis();
     if (r->notifyMs == 0ULL) r->notifyMs = now;
     char path[64], body[200];
+    const char* msg = !r->notifyFault ? r->message
+                    : (r->name[0] == 'w' ? "Water reservoir sensor is not reading"
+                                         : "Fertilizer reservoir sensor is not reading");
     snprintf(path, sizeof(path), "notifications/reservoir_low_%s_%llu", r->name, r->notifyMs);
     snprintf(body, sizeof(body),
              "{\"type\":\"reservoir_low\",\"source\":\"%s\",\"message\":\"%s\",\"createdAt\":%llu}",
-             r->name, r->message, r->notifyMs);
+             r->name, msg, r->notifyMs);
     if (c.put(path, body)) r->notifyPending = false;
     return;
   }
