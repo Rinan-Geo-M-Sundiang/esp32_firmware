@@ -11,7 +11,7 @@
 
 // TESTING_FAST_TIMERS (see irrigation_types.h) also shrinks the water cap
 // so a session caps in ~10 seconds instead of ~90, so you can actually
-// watch the cap -> cooldown -> escalation sequence happen live.
+// watch the cap -> rest -> escalation sequence happen live.
 #ifdef TESTING_FAST_TIMERS
   #define FLOW_RATE_LPM        2.0f
   #define WATER_LIMIT_LOWLAND  0.33f  // caps after ~10s at 2.0 L/min

@@ -14,54 +14,6 @@
   #include "rtdb_client.h"
 #endif
 
-// ─── Thresholds (legacy single-zone model — superseded by the dual-zone
-// irrigation_types.h/irrigation_zones.h logic. Kept for reference only,
-// unused by main.ino as of this revision.) ──────────────────────────────
-struct Thresholds {
-  float tempOn;
-  float tempOff;
-  float moistureOn;
-  float moistureOff;
-  float moistureWarn;
-  float temperatureWarn;
-  float humidityWarn;
-  float tdsOn;
-  float tdsOff;
-};
-
-#ifdef ARDUINO
-inline Thresholds fetchRemoteThresholds(RtdbClient& client) {
-  Thresholds defaults = {40.0f, 15.0f, 30.0f, 60.0f, 40.0f, 20.0f, 50.0f, 500.0f, 700.0f};
-
-  String payload;
-  if (!client.get("config/thresholds", payload)) return defaults;
-
-  Serial.printf("RAW_JSON: %s\n", payload.c_str());
-
-  Thresholds result = defaults;
-  result.tempOn          = JsonField::asFloat(payload, "tempOn",          defaults.tempOn);
-  result.tempOff         = JsonField::asFloat(payload, "tempOff",         defaults.tempOff);
-  result.moistureOn      = JsonField::asFloat(payload, "moistureOn",      defaults.moistureOn);
-  result.moistureOff     = JsonField::asFloat(payload, "moistureOff",     defaults.moistureOff);
-  result.moistureWarn    = JsonField::asFloat(payload, "moistureWarn",    defaults.moistureWarn);
-  result.temperatureWarn = JsonField::asFloat(payload, "temperatureWarn", defaults.temperatureWarn);
-  result.humidityWarn    = JsonField::asFloat(payload, "humidityWarn",    defaults.humidityWarn);
-  result.tdsOn           = JsonField::asFloat(payload, "tdsOn",           defaults.tdsOn);
-  result.tdsOff          = JsonField::asFloat(payload, "tdsOff",          defaults.tdsOff);
-
-  return result;
-}
-#endif
-
-// Pure — legacy single-zone rule, kept for reference only, unused now.
-inline bool decideIrrigation(float avgTemp, float avgMoisture,
-                              const Thresholds& t, bool wasOn) {
-  if (!wasOn) {
-    return avgTemp >= t.tempOn || avgMoisture <= t.moistureOn;
-  }
-  return !(avgMoisture >= t.moistureOff);
-}
-
 // ─── Fertilizer schedule (single pump, shared window) ──────────────────────
 struct FertSchedule {
   int  startHour;
@@ -72,53 +24,36 @@ struct FertSchedule {
   int  durationSec; // 10 to 30; 0 = older saved schedule that has an end time
 };
 
-#ifdef ARDUINO
-inline FertSchedule fetchFertSchedule(RtdbClient& client) {
-  FertSchedule defaults = { 6, 0, 6, 15, { false, true, false, true, false, true, false } };
+// Pure — any time field that is not a whole number in range ignores the whole
+// schedule and keeps `lastGood`. No durationSec = older schedule with an end time.
+inline FertSchedule parseFertSchedule(const String& payload, const FertSchedule& lastGood) {
+  if (payload == "null" || payload.length() == 0) return lastGood;
 
-  static FertSchedule lastGood = defaults;
+  FertSchedule r = { 6, 0, 6, 15, { false, true, false, true, false, true, false }, 0 };
+  bool ok = JsonField::readWhole(payload, "startHour",   0, 23, r.startHour)
+         && JsonField::readWhole(payload, "startMinute", 0, 59, r.startMinute)
+         && JsonField::readWhole(payload, "endHour",     0, 23, r.endHour)
+         && JsonField::readWhole(payload, "endMinute",   0, 59, r.endMinute);
+  // 0 means "not present", so a stored 0 has to be refused separately.
+  if (JsonField::rawValue(payload, "durationSec").length() > 0)
+    ok = ok && JsonField::readWhole(payload, "durationSec", 10, 30, r.durationSec);
+  if (!ok) return lastGood;
 
-  String payload;
-  if (!client.get("config/fert_schedule", payload)) return defaults;
-  if (payload == "null" || payload.length() == 0) return defaults;
-
-  Serial.printf("FERT_SCHED_RAW: %s\n", payload.c_str());
-
-  FertSchedule result = defaults;
-  result.startHour   = JsonField::asInt(payload, "startHour",   defaults.startHour);
-  result.startMinute = JsonField::asInt(payload, "startMinute", defaults.startMinute);
-  result.endHour     = JsonField::asInt(payload, "endHour",     defaults.endHour);
-  result.endMinute   = JsonField::asInt(payload, "endMinute",   defaults.endMinute);
-
-  result.days[0] = JsonField::asBool(payload, "sun", defaults.days[0]);
-  result.days[1] = JsonField::asBool(payload, "mon", defaults.days[1]);
-  result.days[2] = JsonField::asBool(payload, "tue", defaults.days[2]);
-  result.days[3] = JsonField::asBool(payload, "wed", defaults.days[3]);
-  result.days[4] = JsonField::asBool(payload, "thu", defaults.days[4]);
-  result.days[5] = JsonField::asBool(payload, "fri", defaults.days[5]);
-  result.days[6] = JsonField::asBool(payload, "sat", defaults.days[6]);
-
-  // A stored run length outside 10..30 is ignored: keep the last good schedule.
-  if (JsonField::rawValue(payload, "durationSec").length() > 0) {
-    result.durationSec = JsonField::asInt(payload, "durationSec", 0);
-    if (result.durationSec < 10 || result.durationSec > 30) return lastGood;
-  }
-
-  lastGood = result;
-  return result;
+  const char* const names[7] = { "sun", "mon", "tue", "wed", "thu", "fri", "sat" };
+  for (int i = 0; i < 7; i++) r.days[i] = JsonField::asBool(payload, names[i], r.days[i]);
+  return r;
 }
 
-// Legacy — two-source version, unused now that there's a single fertilizer
-// pump. Needs RtdbClient-fetched activeSource, so it's Arduino-only.
-inline int fetchFertActiveSource(RtdbClient& client) {
-  int defaultSource = 2;
+#ifdef ARDUINO
+inline FertSchedule fetchFertSchedule(RtdbClient& client) {
+  static FertSchedule lastGood = { 6, 0, 6, 15, { false, true, false, true, false, true, false }, 0 };
 
   String payload;
-  if (!client.get("config/fert_active_source", payload)) return defaultSource;
+  if (!client.get("config/fert_schedule", payload)) return lastGood;
+  Serial.printf("FERT_SCHED_RAW: %s\n", payload.c_str());
 
-  if (payload.indexOf("organic")  >= 0) return 3;
-  if (payload.indexOf("leachate") >= 0) return 2;
-  return defaultSource;
+  lastGood = parseFertSchedule(payload, lastGood);
+  return lastGood;
 }
 #endif
 

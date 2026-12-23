@@ -26,11 +26,18 @@ struct MistConfig {
 // Defaults used until config/misting is read.
 static const MistConfig MIST_DEFAULTS = { 32.0f, 70.0f };
 
-// Pure — missing or bad fields fall back to `defaults`.
-inline MistConfig parseMistConfig(const String& payload, const MistConfig& defaults) {
-  MistConfig r = defaults;
-  r.tempOn     = JsonField::asFloat(payload, "tempOn",     defaults.tempOn);
-  r.humidityOn = JsonField::asFloat(payload, "humidityOn", defaults.humidityOn);
+#define MIST_RUN_MS  MAX_RUN_MS               // one auto run (core 2: 30 s)
+#ifdef TESTING_FAST_TIMERS
+  #define MIST_REST_MS (10UL * 1000UL)
+#else
+  #define MIST_REST_MS (5UL * 60UL * 1000UL)   // rest after every auto run
+#endif
+
+// Pure — a missing, non-number or out-of-range field keeps the `lastGood` value.
+inline MistConfig parseMistConfig(const String& payload, const MistConfig& lastGood) {
+  MistConfig r = lastGood;
+  JsonField::readRange(payload, "tempOn",     30.0f, 40.0f, r.tempOn);
+  JsonField::readRange(payload, "humidityOn", 30.0f, 75.0f, r.humidityOn);
   return r;
 }
 
@@ -60,12 +67,28 @@ public:
 
   // Decide, then drive the pump. Low water also cancels a manual
   // override (same rule as fertilizer lock). A sensor fault blocks
-  // auto only; manual override still works.
+  // auto only; manual override still works. An auto run lasts up to
+  // MIST_RUN_MS and is followed by a rest, however it ended. Manual runs
+  // ignore the rest and do not start one.
   void update(Pump& pump, const ZoneReading& r, bool waterSafe) {
     if (!waterSafe) pump.overrideActive = false;
-    pump.update(decide(r, waterSafe));
+    unsigned long now  = millis();
+    bool          want = decide(r, waterSafe);
+    if (_resting && now - _sinceMs >= MIST_REST_MS) _resting = false;
+    if (_running && (!want || now - _sinceMs >= MIST_RUN_MS)) {
+      _running = false;
+      _resting = true;
+      _sinceMs = now;
+    } else if (!_running && !_resting && want && !pump.overrideActive) {
+      _running = true;
+      _sinceMs = now;
+    }
+    pump.update(_running);
   }
 
 private:
-  MistConfig _cfg;
+  MistConfig    _cfg;
+  bool          _running = false;   // an auto run is on
+  bool          _resting = false;
+  unsigned long _sinceMs = 0;       // start of the current run or rest
 };

@@ -100,7 +100,7 @@ Pump pumpMist("PUMP3(misting)", RELAY_PIN_MIST, SOLENOID_PIN_MIST);
 MistingController mistingCtrl;
 PolledConfig<MistConfig> mistCfg(rtdb, "config/misting_updated",
     CONFIG_POLL_INTERVAL,
-    [](RtdbClient& c) { return fetchMistConfig(c, "config/misting", MIST_DEFAULTS); },
+    [](RtdbClient& c) { return fetchMistConfig(c, "config/misting", mistCfg.value()); },
     MIST_DEFAULTS);
 
 // Reservoir lock (reservoir.h). waterReservoirSafe follows the water tank; irrigation and
@@ -112,6 +112,11 @@ Reservoir waterRes("water", "Water reservoir is at low capacity",
 Reservoir fertRes("fertilizer", "Fertilizer reservoir is at low capacity",
                   RES_FERT_TRIG_PIN, RES_FERT_ECHO_PIN, RES_FERT_EMPTY_CM, RES_FERT_FULL_CM);
 
+PolledConfig<ReservoirLow> reservoirLowCfg(rtdb, "config/reservoir_low_updated",
+    CONFIG_POLL_INTERVAL,
+    [](RtdbClient& c) { return fetchReservoirLow(c, reservoirLowCfg.value()); },
+    ReservoirLow{ RES_LOW_DEFAULT_PCT, RES_LOW_DEFAULT_PCT });
+
 PolledConfig<FertSchedule> fertScheduleCfg(rtdb, "config/fert_schedule_updated",
                                           CONFIG_POLL_INTERVAL, fetchFertSchedule,
                                           FertSchedule{6,0,6,15,{false,true,false,true,false,true,false}});
@@ -122,11 +127,11 @@ PolledConfig<FertSchedule> fertScheduleCfg(rtdb, "config/fert_schedule_updated",
 // fetchHighlandThresholds() wrapper functions are needed. ──────────────────
 PolledConfig<ZoneThresholds> lowlandThreshCfg(rtdb, "config/thresholds_updated",
     CONFIG_POLL_INTERVAL,
-    [](RtdbClient& c) { return fetchZoneThresholds(c, "config/thresholds", lowlandThresh); },
+    [](RtdbClient& c) { return fetchZoneThresholds(c, "config/thresholds", lowlandThreshCfg.value()); },
     lowlandThresh);
 PolledConfig<ZoneThresholds> highlandThreshCfg(rtdb, "config/thresholds_highland_updated",
     CONFIG_POLL_INTERVAL,
-    [](RtdbClient& c) { return fetchZoneThresholds(c, "config/thresholds_highland", highlandThresh); },
+    [](RtdbClient& c) { return fetchZoneThresholds(c, "config/thresholds_highland", highlandThreshCfg.value()); },
     highlandThresh);
 
 // ─── Irrigation zone state (dual-zone, finalized logic) ────────────────────
@@ -141,8 +146,8 @@ IrrigationCause highlandCause = NONE;
 EmergencyCapHistory lowlandCapHistory;
 EmergencyCapHistory highlandCapHistory;
 
-unsigned long lowlandNormalCooldownUntilMs  = 0;
-unsigned long highlandNormalCooldownUntilMs = 0;
+ZoneRest lowlandRest;
+ZoneRest highlandRest;
 
 WaterBudget lowlandBudget;
 WaterBudget highlandBudget;
@@ -188,6 +193,8 @@ float soilToPercent(int raw) {
 
 // Read both tanks, then publish the lock state the pumps use.
 void readReservoirs() {
+  waterRes.lowPct = reservoirLowCfg.value().water;
+  fertRes.lowPct  = reservoirLowCfg.value().fertilizer;
   waterRes.read();
   fertRes.read();
   waterReservoirSafe      = waterRes.safe;
@@ -332,11 +339,11 @@ void handleSimSerial() {
     tok[1].toUpperCase();
     if (tok[1] == "L") {
       lowlandCapHistory = EmergencyCapHistory{};
-      lowlandNormalCooldownUntilMs = 0;
+      lowlandRest = ZoneRest{};
       Serial.println("SIM: lowland cap history / mechanical lock cleared");
     } else if (tok[1] == "H") {
       highlandCapHistory = EmergencyCapHistory{};
-      highlandNormalCooldownUntilMs = 0;
+      highlandRest = ZoneRest{};
       Serial.println("SIM: highland cap history / mechanical lock cleared");
     }
   } else {
@@ -380,10 +387,10 @@ void updateIrrigation() {
 
   evaluateZone(lowlandState,  lowlandReading,  lowlandThreshCfg.value(),  lowlandVpd,
                lowlandCause,  lowlandBudget,  WATER_LIMIT_LOWLAND,
-               lowlandCapHistory,  lowlandNormalCooldownUntilMs, waterReservoirSafe);
+               lowlandCapHistory,  lowlandRest, waterReservoirSafe);
   evaluateZone(highlandState, highlandReading, highlandThreshCfg.value(), highlandVpd,
                highlandCause, highlandBudget, WATER_LIMIT_HIGHLAND,
-               highlandCapHistory, highlandNormalCooldownUntilMs, waterReservoirSafe);
+               highlandCapHistory, highlandRest, waterReservoirSafe);
 
   manual.sync(R_LOWLAND,  lowlandState.manualOverride);
   manual.sync(R_HIGHLAND, highlandState.manualOverride);
@@ -462,6 +469,7 @@ void setup() {
     lowlandThreshCfg.forceFetch();
     highlandThreshCfg.forceFetch();
     mistCfg.forceFetch();
+    reservoirLowCfg.forceFetch();
     mistingCtrl.setConfig(mistCfg.value());
 
     Serial.printf("BOOT FERT SCHEDULE  %02d:%02d, %d s (0 = old end-time schedule)\n",
@@ -503,6 +511,7 @@ void loop() {
   fertScheduleCfg.poll();
   lowlandThreshCfg.poll();
   highlandThreshCfg.poll();
+  reservoirLowCfg.poll();
   if (mistCfg.poll()) mistingCtrl.setConfig(mistCfg.value());
 
   // 2. Read sensors on interval (every 5s).

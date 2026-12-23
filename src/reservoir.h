@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include "rtdb_client.h"
 #include "firebase_uploader.h"   // firebaseEpochMs()
+#include "json_field.h"
 
 // Tank distances are PLACEHOLDERS — edit, or override at compile time.
 // Keep FULL at 25 cm or more: the JSN-SR04T cannot measure close to its face.
@@ -28,8 +29,8 @@
 #define RES_PINGS            3
 #define RES_MIN_CM           20.0f    // closer than this = bad read
 #define RES_MAX_CM           450.0f   // farther than this = bad read
-#define RES_LOCK_PCT         30.0f    // at or below: unsafe
-#define RES_UNLOCK_PCT       35.0f    // at or above: safe again
+#define RES_LOW_DEFAULT_PCT  30.0f    // at or below: unsafe (config/reservoir_low)
+#define RES_UNLOCK_GAP_PCT   5.0f     // safe again at low + this
 #define RES_BAD_READS_MAX    3
 #define RES_PING_GAP_MS      25UL
 #define RES_ECHO_TIMEOUT_US  30000UL
@@ -41,6 +42,23 @@ inline float reservoirPercent(float cm, float emptyCm, float fullCm) {
   return constrain(pct, 0.0f, 100.0f);
 }
 
+// Each tank's low level, set on the dashboard (5 to 95).
+struct ReservoirLow { float water; float fertilizer; };
+
+// Pure — a missing, non-number or out-of-range field keeps the `lastGood` value.
+inline ReservoirLow parseReservoirLow(const String& payload, const ReservoirLow& lastGood) {
+  ReservoirLow r = lastGood;
+  JsonField::readRange(payload, "water",      5.0f, 95.0f, r.water);
+  JsonField::readRange(payload, "fertilizer", 5.0f, 95.0f, r.fertilizer);
+  return r;
+}
+
+inline ReservoirLow fetchReservoirLow(RtdbClient& c, const ReservoirLow& lastGood) {
+  String payload;
+  if (!c.get("config/reservoir_low", payload)) return lastGood;
+  return parseReservoirLow(payload, lastGood);
+}
+
 struct Reservoir {
   const char* name;      // "water" | "fertilizer" (path + notification source)
   const char* message;   // notification text
@@ -49,6 +67,7 @@ struct Reservoir {
 
   const char* why = "";          // why the last read failed (for the Serial print)
   bool  safe = true;             // false = tank locked
+  float lowPct = RES_LOW_DEFAULT_PCT;
   bool  lowByLevel = false;      // current low event came from the level
   int   badReads = 0;
   bool  haveGood = false;
@@ -109,12 +128,12 @@ struct Reservoir {
     }
     badReads = 0;
     level = pct; haveGood = true; goodAtMs = firebaseEpochMs();
-    if (pct <= RES_LOCK_PCT) {
+    if (pct <= lowPct) {
       safe = false;
       if (!lowByLevel) {                                  // new low event: one notification
         lowByLevel = true; notifyPending = true; notifyTried = false; notifyMs = firebaseEpochMs();
       }
-    } else if (pct >= RES_UNLOCK_PCT) {
+    } else if (pct >= lowPct + RES_UNLOCK_GAP_PCT) {
       safe = true; lowByLevel = false; notifyPending = false;   // recovered: drop an unsent notification
     }
     // between the two: no change
