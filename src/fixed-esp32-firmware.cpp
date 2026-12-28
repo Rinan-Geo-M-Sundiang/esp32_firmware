@@ -30,6 +30,7 @@
 #include "irrigation_zones.h"
 #include "misting.h"
 #include "reservoir.h"
+#include "soil.h"
 
 // ─── Pin definitions (original wiring) ──────────────────────────────────────
 // DHT22 sensors
@@ -69,15 +70,11 @@
 // Are the JSN-SR04T sensors fitted? In a simulation build (SIMULATE_SENSORS 1) they are assumed NOT
 // fitted: the tanks read as simulated-full, so empty echo pins cannot lock the system.
 // Bench-testing real JSNs in a simulation build? Set this to 1. (LEVEL / WATER still work either way.)
-#define RES_SENSORS_CONNECTED 1
+#define RES_SENSORS_CONNECTED 0
 #ifndef RES_SENSORS_CONNECTED
   #define RES_SENSORS_CONNECTED (!SIMULATE_SENSORS)
 #endif
 
-
-// ─── Soil calibration ───────────────────────────────────────────────────────
-#define SOIL_DRY 5460  // Raw ADC in dry air  -> 0 % moisture
-#define SOIL_WET  0 // Raw ADC in water    -> 100 % moisture
 
 #define DHT_TYPE DHT22
 DHT dht1(DHT_PIN_1, DHT_TYPE);
@@ -137,8 +134,8 @@ PolledConfig<ZoneThresholds> highlandThreshCfg(rtdb, "config/thresholds_highland
 // ─── Irrigation zone state (dual-zone, finalized logic) ────────────────────
 ZoneState lowlandState;
 ZoneState highlandState;
-ZoneReading lowlandReading  = { 0, 0, 0, false };
-ZoneReading highlandReading = { 0, 0, 0, false };
+ZoneReading lowlandReading  = { 0, 0, 0, false, false };
+ZoneReading highlandReading = { 0, 0, 0, false, false };
 
 IrrigationCause lowlandCause  = NONE;
 IrrigationCause highlandCause = NONE;
@@ -181,14 +178,39 @@ unsigned long lastReservoirRead        = 0;
 float temps[NUM_SENSOR_SETS]       = {25.0f, 25.0f, 25.0f};
 float hums[NUM_SENSOR_SETS]        = {60.0f, 60.0f, 60.0f};
 float moistures[NUM_SENSOR_SETS]   = {77.0f, 77.0f, 77.0f};
-bool  validSensor[NUM_SENSOR_SETS] = {true, true, true};
+bool  validSensor[NUM_SENSOR_SETS] = {true, true, true};   // DHT22
+bool  soilOk[NUM_SENSOR_SETS]      = {true, true, true};
+float soilRawMean[NUM_SENSOR_SETS] = {0, 0, 0};
+float soilVwc[NUM_SENSOR_SETS]     = {0, 0, 0};
+const int SOIL_PINS[NUM_SENSOR_SETS] = { SOIL_PIN_1, SOIL_PIN_2, SOIL_PIN_3 };
 
 void buildZoneReadings();  // defined below; used by handleSimSerial()/setup()
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-float soilToPercent(int raw) {
-  float pct = 100.0f * float(SOIL_DRY - raw) / float(SOIL_DRY - SOIL_WET);
-  return constrain(pct, 0.0f, 100.0f);
+void printSoil(int i) {
+  if (soilOk[i])
+    Serial.printf("SOIL-%d  gpio=%d raw=%.0f vwc=%.2f moist=%.1f\n",
+                  i + 1, SOIL_PINS[i], soilRawMean[i], soilVwc[i], moistures[i]);
+  else
+    Serial.printf("SOIL_ERR sensor-%d  gpio=%d raw=%.0f\n", i + 1, SOIL_PINS[i], soilRawMean[i]);
+}
+
+// A bad raw value keeps the old moisture; soilOk says not to use it.
+void setSoil(int i, float rawMean) {
+  SoilReading r  = soilConvert(SOIL_PINS[i], rawMean);
+  soilRawMean[i] = rawMean;
+  soilOk[i]      = r.ok;
+  if (r.ok) { soilVwc[i] = r.vwc; moistures[i] = r.moisture; }
+}
+
+float readSoilRaw(int pin) {
+  uint32_t sum = 0;
+  for (int s = 0; s < SOIL_SAMPLES; s++) sum += analogRead(pin);
+  return (float)sum / SOIL_SAMPLES;
+}
+
+SensorSet sensorSet(int i) {
+  return { temps[i], hums[i], moistures[i], validSensor[i], soilOk[i] };
 }
 
 // Read both tanks, then publish the lock state the pumps use.
@@ -203,22 +225,25 @@ void readReservoirs() {
 
 void readSensors() {
 #if SIMULATE_SENSORS
-  // Values live in temps[]/hums[]/moistures[]/validSensor[] already —
+  // Values live in temps[]/hums[]/moistures[]/validSensor[]/soilOk[] already —
   // they're written directly by handleSimSerial() from Serial commands.
   // Nothing to do here except echo current state each cycle.
   for (int i = 0; i < NUM_SENSOR_SETS; i++) {
     if (!validSensor[i]) {
       Serial.printf("DHT_ERR sensor-%d (simulated)\n", i + 1);
     } else {
-      Serial.printf("SENSOR-%d  temp=%.1f  hum=%.1f  moist=%.1f (simulated)\n",
-                    i + 1, temps[i], hums[i], moistures[i]);
+      Serial.printf("SENSOR-%d  temp=%.1f  hum=%.1f (simulated)\n", i + 1, temps[i], hums[i]);
     }
+    printSoil(i);
   }
 #else
-  DHT* dhts[NUM_SENSOR_SETS]     = { &dht1, &dht2, &dht3 };
-  int  soilPins[NUM_SENSOR_SETS] = { SOIL_PIN_1, SOIL_PIN_2, SOIL_PIN_3 };
+  DHT* dhts[NUM_SENSOR_SETS] = { &dht1, &dht2, &dht3 };
 
+  // Soil and DHT22 are read independently: one failing does not hide the other.
   for (int i = 0; i < NUM_SENSOR_SETS; i++) {
+    setSoil(i, readSoilRaw(SOIL_PINS[i]));
+    printSoil(i);
+
     float t = dhts[i]->readTemperature();
     float h = dhts[i]->readHumidity();
 
@@ -229,9 +254,8 @@ void readSensors() {
     }
     temps[i]       = t;
     hums[i]        = h;
-    moistures[i]   = soilToPercent(analogRead(soilPins[i]));
     validSensor[i] = true;
-    Serial.printf("SENSOR-%d  temp=%.1f  hum=%.1f  moist=%.1f\n", i + 1, t, h, moistures[i]);
+    Serial.printf("SENSOR-%d  temp=%.1f  hum=%.1f\n", i + 1, t, h);
   }
 #endif
 }
@@ -254,7 +278,7 @@ void readSensors() {
 void applySimReading(int idx, float t, float h, int soilRaw) {
   temps[idx]       = t;
   hums[idx]        = h;
-  moistures[idx]   = soilToPercent(soilRaw);
+  setSoil(idx, soilRaw);        // each pin's own curve
   validSensor[idx] = true;
 }
 
@@ -357,20 +381,10 @@ void handleSimSerial() {
 // highland compartment (standalone). Verify against your actual wiring —
 // this mapping isn't stated in the irrigation doc itself.
 void buildZoneReadings() {
-  bool lowlandValid = validSensor[0] && validSensor[1];
-  if (lowlandValid) {
-    lowlandReading.moisture    = (moistures[0] + moistures[1]) / 2.0f;
-    lowlandReading.temperature = (temps[0] + temps[1]) / 2.0f;
-    lowlandReading.humidity    = (hums[0] + hums[1]) / 2.0f;
-  }
-  lowlandReading.valid = lowlandValid;
-
-  highlandReading.valid = validSensor[2];
-  if (highlandReading.valid) {
-    highlandReading.moisture    = moistures[2];
-    highlandReading.temperature = temps[2];
-    highlandReading.humidity    = hums[2];
-  }
+  const SensorSet lowland[2]  = { sensorSet(0), sensorSet(1) };
+  const SensorSet highland[1] = { sensorSet(2) };
+  lowlandReading  = zoneFrom(lowlandReading,  lowland,  2);
+  highlandReading = zoneFrom(highlandReading, highland, 1);
 }
 
 // ─── updateIrrigation() — the finalized call site from the design doc ──────
@@ -423,6 +437,9 @@ void setup() {
 
   pumpFertilizer.begin();
   pumpMist.begin();
+
+  analogReadResolution(12);                  // soil.h curves assume 12-bit, 11 dB
+  for (int i = 0; i < NUM_SENSOR_SETS; i++) analogSetPinAttenuation(SOIL_PINS[i], ADC_11db);
 
   waterRes.begin();
   fertRes.begin();
@@ -568,8 +585,8 @@ void loop() {
 #if !SIMULATE_SENSORS
   {
     bool blocked[R_COUNT] = {
-      !waterReservoirSafe || lowlandCapHistory.mechanicalLock  || !lowlandReading.valid,
-      !waterReservoirSafe || highlandCapHistory.mechanicalLock || !highlandReading.valid,
+      !waterReservoirSafe || lowlandCapHistory.mechanicalLock  || !lowlandReading.valid  || !lowlandReading.soilValid,
+      !waterReservoirSafe || highlandCapHistory.mechanicalLock || !highlandReading.valid || !highlandReading.soilValid,
       fertLocked,
       !waterReservoirSafe
     };
@@ -590,23 +607,26 @@ void loop() {
       // blended into the uploaded average just because the array slot
       // still holds an old number. validSensor[] is the source of truth,
       // not "does the array have something in it."
-      float sumTemp = 0, sumHum = 0, sumMoist = 0;
+      float sumTemp = 0, sumHum = 0;
       int   validCount = 0;
+      SensorSet sets[NUM_SENSOR_SETS];
+      bool  complete[NUM_SENSOR_SETS];   // only a fully good set writes sensors/*
       for (int i = 0; i < NUM_SENSOR_SETS; i++) {
+        sets[i]     = sensorSet(i);
+        complete[i] = validSensor[i] && soilOk[i];
         if (!validSensor[i]) continue;
-        sumTemp  += temps[i];
-        sumHum   += hums[i];
-        sumMoist += moistures[i];
+        sumTemp += temps[i];
+        sumHum  += hums[i];
         validCount++;
       }
-      float avgTemp     = sumTemp  / validCount;
-      float avgHum      = sumHum   / validCount;
-      float avgMoisture = sumMoist / validCount;
+      float avgTemp     = sumTemp / validCount;
+      float avgHum      = sumHum  / validCount;
+      float avgMoisture = soilAverage(sets, NUM_SENSOR_SETS);   // NAN = none good
 
-      Serial.printf("AVG  temp=%.1f  hum=%.1f  moisture=%.1f  (from %d/%d valid sensors)\n",
+      Serial.printf("AVG  temp=%.1f  hum=%.1f  moisture=%.1f  (DHT from %d/%d sensors)\n",
                     avgTemp, avgHum, avgMoisture, validCount, NUM_SENSOR_SETS);
 
-      uploadOrBuffer(rtdb, avgTemp, avgHum, avgMoisture, temps, hums, moistures, validSensor);
+      uploadOrBuffer(rtdb, avgTemp, avgHum, avgMoisture, temps, hums, moistures, complete);
     }
   }
 

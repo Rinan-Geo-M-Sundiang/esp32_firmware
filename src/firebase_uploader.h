@@ -100,7 +100,8 @@ inline bool _pushAverages(RtdbClient& client, float avgTemp, float avgHum, float
   bool ok = true;
   if (!client.putFloat("averages/temperature", avgTemp)) ok = false;
   if (!client.putFloat("averages/humidity",    avgHum))  ok = false;
-  if (!client.putFloat("averages/moisture",    avgMoisture)) ok = false;
+  // NAN = no good soil reading: leave the node alone, never write a made-up 0.
+  if (!isnan(avgMoisture) && !client.putFloat("averages/moisture", avgMoisture)) ok = false;
   if (!client.putFloat("averages/vpd",         computeVPD(avgTemp, avgHum))) ok = false;
   return ok;
 }
@@ -165,7 +166,7 @@ inline void uploadOrBuffer(RtdbClient& client, float avgTemp, float avgHum, floa
     Serial.printf("SYNC: draining %d buffered average(s)\n", _offBuf.count());
     Reading r;
     while (_offBuf.pop(r)) {
-      if (!_pushAverages(client, r.temp, r.hum, 0.0f)) {
+      if (!_pushAverages(client, r.temp, r.hum, NAN)) {   // buffer holds no moisture
         _offBuf.push(r.temp, r.hum, r.ts);
         Serial.println(F("SYNC: REST error, aborting drain"));
         break;

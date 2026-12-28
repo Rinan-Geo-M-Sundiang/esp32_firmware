@@ -62,6 +62,13 @@ public:
     return _putAt(full, jsonBody);
   }
 
+  // PATCH: updates only the fields in jsonBody; the node's other fields stay.
+  bool patch(const char* path, const char* jsonBody) {
+    char full[160];
+    if (!_scopedPath(path, full, sizeof(full))) return false;
+    return _putAt(full, jsonBody, "PATCH");
+  }
+
   // Convenience for the common "write one number" case (averages).
   bool putFloat(const char* path, float value) {
     char body[32];
@@ -166,7 +173,7 @@ private:
   }
 
   // PUT at an absolute RTDB path (no systems/<id>/ prefix added).
-  bool _putAt(const char* fullPath, const char* jsonBody) {
+  bool _putAt(const char* fullPath, const char* jsonBody, const char* method = "PUT") {
     if (WiFi.status() != WL_CONNECTED) return false;
 
     WiFiClientSecure client;
@@ -187,11 +194,11 @@ private:
     http.setTimeout(RTDB_TIMEOUT_MS);
 
     http.addHeader(F("Content-Type"), F("application/json"));
-    int code = http.PUT((uint8_t*)jsonBody, strlen(jsonBody));
+    int code = http.sendRequest(method, (uint8_t*)jsonBody, strlen(jsonBody));
     http.end();
 
     if (code < 200 || code > 299) {
-      Serial.printf("RTDB_ERR PUT %d -> %s\n", code, fullPath);
+      Serial.printf("RTDB_ERR %s %d -> %s\n", method, code, fullPath);
       return false;
     }
     return true;

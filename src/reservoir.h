@@ -9,7 +9,7 @@
 // Measured tank distances, sensor face to water (override at compile time if remounted).
 // Anything under 20 cm (RES_MIN_CM) is a bad read: the JSN-SR04T cannot measure close to its face.
 #ifndef RES_WATER_EMPTY_CM
-#define RES_WATER_EMPTY_CM 66.0f
+#define RES_WATER_EMPTY_CM 65.0f
 #endif
 #ifndef RES_WATER_FULL_CM
 #define RES_WATER_FULL_CM   30.0f
@@ -199,7 +199,14 @@ inline void reservoirService(RtdbClient& c, Reservoir& a, Reservoir& b) {
     r->pushedOnce = true; r->lastPushMs = millis();
     char path[40], body[128], level[24] = "";
     snprintf(path, sizeof(path), "reservoirs/%s", r->name);
-    if (r->haveGood) snprintf(level, sizeof(level), "\"level\":%.1f,", r->level);   // last good level
+    if (!r->haveGood) {
+      // No good read since boot: send only the fault, so the level and time
+      // already stored from before the restart are kept.
+      snprintf(body, sizeof(body), "{\"low\":%s,\"sensorOk\":false}", r->safe ? "false" : "true");
+      c.patch(path, body);
+      return;
+    }
+    snprintf(level, sizeof(level), "\"level\":%.1f,", r->level);   // last good level
     snprintf(body, sizeof(body), "{%s\"low\":%s,\"sensorOk\":%s,\"updatedAt\":%llu}",
              level, r->safe ? "false" : "true", sensorOk ? "true" : "false",
              r->goodAtMs ? r->goodAtMs : now);

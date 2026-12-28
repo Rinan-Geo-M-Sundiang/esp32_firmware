@@ -42,14 +42,15 @@ void evaluateZone(ZoneState& state, const ZoneReading& reading,
     endPulse(latchedCause, state, rest, now);
     state.finalActive    = false;
     state.manualOverride = false;
-    state.sensorFault    = !reading.valid;
+    state.sensorFault    = !reading.valid || !reading.soilValid;
     return;
   }
 
   // ── Fail-safe first: dead sensor fails CLOSED, overrides manual too ──
-  if (!reading.valid) {
+  if (!reading.valid || !reading.soilValid) {
     endPulse(latchedCause, state, rest, now);
     state.finalActive = false;
+    state.manualOverride = false;   // ends a manual run; it must not resume by itself
     state.sensorFault = true;
     return;
   }

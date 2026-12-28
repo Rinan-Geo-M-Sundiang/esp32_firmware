@@ -4,6 +4,7 @@
 // full grill trail (Q1-Q5) behind these values.
 #pragma once
 #include <Arduino.h>
+#include <math.h>    // NAN in soilAverage()
 #include "json_field.h"  // JsonField::asFloat, used by parseZoneThresholds below
 
 #ifdef ARDUINO
@@ -23,8 +24,35 @@ struct ZoneReading {
   float moisture;     // %FC, already averaged/fail-closed upstream
   float temperature;  // deg C
   float humidity;     // % RH
-  bool  valid;         // false => fail-closed, evaluateZone() forces OFF
+  bool  valid;         // DHT22 good (temperature, humidity). Misting needs only this.
+  bool  soilValid;     // soil sensor good. Irrigation needs both.
 };
+
+// One sensor set (DHT22 + soil probe) as last read.
+struct SensorSet { float temp, hum, moisture; bool dhtOk, soilOk; };
+
+// Pure — a zone from its sets. Any faulted set faults that half of the zone;
+// the faulted half keeps its previous values.
+inline ZoneReading zoneFrom(ZoneReading z, const SensorSet* s, int n) {
+  float temp = 0, hum = 0, moist = 0;
+  z.valid = true; z.soilValid = true;
+  for (int i = 0; i < n; i++) {
+    temp += s[i].temp; hum += s[i].hum; moist += s[i].moisture;
+    z.valid     = z.valid && s[i].dhtOk;
+    z.soilValid = z.soilValid && s[i].soilOk;
+  }
+  if (z.valid)     { z.temperature = temp / n; z.humidity = hum / n; }
+  if (z.soilValid) z.moisture = moist / n;
+  return z;
+}
+
+// Pure — mean moisture over fully good sets. NAN = none, so nothing is written.
+inline float soilAverage(const SensorSet* s, int n) {
+  float sum = 0; int count = 0;
+  for (int i = 0; i < n; i++)
+    if (s[i].dhtOk && s[i].soilOk) { sum += s[i].moisture; count++; }
+  return count ? sum / count : NAN;
+}
 
 struct ZoneState {
   bool autoActive     = false;

@@ -50,9 +50,24 @@ All relay/solenoid pins are **active-LOW** (`LOW` = open/on, `HIGH` = closed/off
 
 **⚠️ Flagged in the source as unverified:** the code comments say the highland pin assignments and the pin map generally should be checked against the actual wiring plan before flashing — they were not confirmed against an external wiring document at the time this code was written.
 
-Soil calibration is linear between two raw ADC endpoints:
-- `SOIL_DRY = 0` → 0% moisture
-- `SOIL_WET = 5460` → 100% moisture
+### Soil calibration (`soil.h`)
+
+Soil moisture is **% of field capacity (FC)**. Each reading is the mean of 32 ADC samples (12-bit, 11 dB), then:
+
+- `VWC = a × (raw / 1000)^-1.5 + b`
+- `moisture = VWC / FC × 100`, limited to 0 to 100, with `FC = 26.4072408`
+
+| GPIO | Sensor | a | b |
+|---|---|---|---|
+| 35 | lowland, tomato | 13.0163684 | 6.8686768 |
+| 32 | lowland, eggplant | 12.8133169 | 7.6341425 |
+| 34 | highland, bell pepper | 14.0344615 | 8.0690533 |
+
+A mean raw below 100 or above 4000 is a **soil sensor fault**: that zone's irrigation (auto and manual) stops until the next good read, the set writes no `sensors/*` and is left out of `averages/moisture` (not written if no set is good). Misting is not affected.
+
+Limits: FC is provisional (wettest sample tested, not measured). Output cannot go below about 32 to 37%. A sensor in open air can read as normal dry soil. No calibration points between about raw 1700 and 3300. VWC values assume each sample filled exactly 1000 mL at 1000 g. The ADC settings were not checked against the calibration sketch (`soil_stream.ino`), so a board check is required.
+
+Host test: `g++ -std=gnu++11 -Itest/host/stubs -Isrc test/host/test_soil.cpp -o /tmp/t && /tmp/t`
 
 ## 4. Timing Constants
 
@@ -95,7 +110,7 @@ Executed roughly every 100 ms, in this order:
 
 - `IrrigationCause`: `NONE | NORMAL | EMERGENCY` — what triggered the current latched irrigation session, if any.
 - `ZoneThresholds{ smNormal, smEmergency, smStop }`: soil-moisture (%FC) thresholds. `smEmergency` is always drier than `smNormal` by design.
-- `ZoneReading{ moisture, temperature, humidity, valid }`: current sensor snapshot for a zone; `valid = false` forces a fail-closed state.
+- `ZoneReading{ moisture, temperature, humidity, valid, soilValid }`: current sensor snapshot for a zone; `valid` is the DHT22, `soilValid` the soil sensor. Either one false stops irrigation; misting uses only `valid`.
 - `ZoneState{ autoActive, manualOverride, finalActive, sensorFault }`: per-zone runtime state.
 - `EmergencyCapHistory{ escalationWindowStartMs, cooldownUntilMs, mechanicalLock }`: tracks repeated emergency-cap events for fault escalation. Escalation memory (6-hour window) and routine cooldown (30-minute re-latch delay) are tracked as **separate fields** so that resetting one doesn't erase the other.
 
@@ -132,7 +147,7 @@ Each zone tracks liters dispensed in the current session (`WaterBudget`). `water
 
 This is the single authoritative decision function for both zones (called once per zone per loop iteration). Evaluation order:
 
-1. **Fail-safe (invalid sensor)** — if `reading.valid` is false, the zone is forced off (`autoActive = false`, `finalActive = false`), `sensorFault = true` is set, and the function returns immediately. This overrides manual override too.
+1. **Fail-safe (invalid sensor)** — if `reading.valid` or `reading.soilValid` is false, the zone is forced off (`autoActive = false`, `finalActive = false`, manual run ended), `sensorFault = true` is set, and the function returns immediately. This overrides manual override too.
 2. **Mechanical lock** — if `capHistory.mechanicalLock` is set (from repeated capped emergencies), the zone is forced off and manual override is **not** consulted. Only an external "dashboard clear-fault" action (outside this function) can reset the lock.
 3. **Stop condition** — if soil moisture `sm >= smStop`, the zone's auto-latch is cleared regardless of any other state.
 4. **Cooldown-blocked re-latch** — if `sm <= smEmergency` and still within the post-cap cooldown window, a **fresh** latch is blocked (this also implicitly blocks the "normal" branch, since emergency-dry moisture always also satisfies the normal-branch condition). An already-active latched session is left alone.
