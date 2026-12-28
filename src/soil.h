@@ -8,7 +8,7 @@
 #pragma once
 #include <math.h>
 
-#define SOIL_FC_VWC   16.8354567f   
+#define SOIL_FC_VWC   15.6f   
 #define SOIL_RAW_MIN  100.0f        // below or above this range = sensor fault
 #define SOIL_RAW_MAX  4000.0f
 #define SOIL_SAMPLES  32            // ADC samples averaged per reading
