@@ -31,6 +31,7 @@
 #include "misting.h"
 #include "reservoir.h"
 #include "soil.h"
+#include "humidity_cal.h"
 
 // ─── Pin definitions (original wiring) ──────────────────────────────────────
 // DHT22 sensors
@@ -252,10 +253,12 @@ void readSensors() {
       Serial.printf("DHT_ERR sensor-%d\n", i + 1);
       continue;
     }
+    float rawH     = h;
+    h              = correctHumidity(i, h);   // once, here only
     temps[i]       = t;
     hums[i]        = h;
     validSensor[i] = true;
-    Serial.printf("SENSOR-%d  temp=%.1f  hum=%.1f\n", i + 1, t, h);
+    Serial.printf("SENSOR-%d  temp=%.1f  hum=%.1f  raw=%.1f\n", i + 1, t, h, rawH);
   }
 #endif
 }

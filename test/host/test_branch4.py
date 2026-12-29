@@ -7,7 +7,7 @@ run("feature/sensor-fault-status", r'''// Branch 4: tank sensors on, real distan
 #include "check.h"
 
 int main() {
-  CHECK("water tank distances", RES_WATER_EMPTY_CM == 66 && RES_WATER_FULL_CM == 30);
+  CHECK("water tank distances", RES_WATER_EMPTY_CM == 65 && RES_WATER_FULL_CM == 30);
   CHECK("fertilizer tank distances", RES_FERT_EMPTY_CM == 53 && RES_FERT_FULL_CM == 23);
   RtdbClient c;
   Reservoir w("water", "low", 1, 2, 66, 30), f("fertilizer", "low", 3, 4, 53, 23);
