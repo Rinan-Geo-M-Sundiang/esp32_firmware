@@ -24,6 +24,9 @@ struct FertSchedule {
   int  durationSec; // 10 to 30; 0 = older saved schedule that has an end time
 };
 
+// Used until a schedule is saved. Same as the dashboard: 06:00 Mon/Wed/Fri, 20 s.
+static const FertSchedule FERT_DEFAULT = { 6, 0, 6, 15, { false, true, false, true, false, true, false }, 20 };
+
 // Pure — any time field that is not a whole number in range ignores the whole
 // schedule and keeps `lastGood`. No durationSec = older schedule with an end time.
 inline FertSchedule parseFertSchedule(const String& payload, const FertSchedule& lastGood) {
@@ -46,7 +49,7 @@ inline FertSchedule parseFertSchedule(const String& payload, const FertSchedule&
 
 #ifdef ARDUINO
 inline FertSchedule fetchFertSchedule(RtdbClient& client) {
-  static FertSchedule lastGood = { 6, 0, 6, 15, { false, true, false, true, false, true, false }, 0 };
+  static FertSchedule lastGood = FERT_DEFAULT;
 
   String payload;
   if (!client.get("config/fert_schedule", payload)) return lastGood;

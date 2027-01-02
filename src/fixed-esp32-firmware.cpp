@@ -117,8 +117,7 @@ PolledConfig<ReservoirLow> reservoirLowCfg(rtdb, "config/reservoir_low_updated",
     ReservoirLow{ RES_LOW_DEFAULT_PCT, RES_LOW_DEFAULT_PCT });
 
 PolledConfig<FertSchedule> fertScheduleCfg(rtdb, "config/fert_schedule_updated",
-                                          CONFIG_POLL_INTERVAL, fetchFertSchedule,
-                                          FertSchedule{6,0,6,15,{false,true,false,true,false,true,false}});
+                                          CONFIG_POLL_INTERVAL, fetchFertSchedule, FERT_DEFAULT);
 
 // ─── Dual-zone irrigation thresholds, polled from RTDB (config/thresholds,
 // config/thresholds_highland). Each lambda already knows its own RTDB path
@@ -166,6 +165,7 @@ ManualControl manual;
 Load loadWaterPump("WATER_PUMP",     RELAY_PIN);
 Load loadLowland  ("LOWLAND_VALVE",  SOLENOID_PIN_LOWLAND);
 Load loadHighland ("HIGHLAND_VALVE", SOLENOID_PIN_HIGHLAND);
+PumpShare pumpShare;   // one zone at a time (irrigation_zones.h)
 
 bool lastLoggedLowlandFault  = false;
 bool lastLoggedHighlandFault = false;
@@ -468,10 +468,12 @@ void updateIrrigation() {
 
   evaluateZone(lowlandState,  lowlandReading,  lowlandThreshCfg.value(),  lowlandVpd,
                lowlandCause,  lowlandBudget,  WATER_LIMIT_LOWLAND,
-               lowlandCapHistory,  lowlandRest, waterReservoirSafe);
+               lowlandCapHistory,  lowlandRest, waterReservoirSafe,
+               pumpShare.freeFor(lowlandState.finalActive, highlandState.finalActive));
   evaluateZone(highlandState, highlandReading, highlandThreshCfg.value(), highlandVpd,
                highlandCause, highlandBudget, WATER_LIMIT_HIGHLAND,
-               highlandCapHistory, highlandRest, waterReservoirSafe);
+               highlandCapHistory, highlandRest, waterReservoirSafe,
+               pumpShare.freeFor(highlandState.finalActive, lowlandState.finalActive));   // lowland is already updated
 
   checkZone(lowlandCheck,  "low",  lowlandCause,  lowlandState,  lowlandReading,  lowlandThreshCfg.value(),  lowlandRest);
   checkZone(highlandCheck, "high", highlandCause, highlandState, highlandReading, highlandThreshCfg.value(), highlandRest);
@@ -486,6 +488,7 @@ void updateIrrigation() {
   bool lowlandOut  = loadLowland.drive(lowlandState.finalActive);
   bool highlandOut = loadHighland.drive(highlandState.finalActive);
   bool pumpOut     = loadWaterPump.drive(lowlandOut || highlandOut);
+  pumpShare.note(pumpOut);
   if (loadLowland.takeTrip())   Serial.println("LOWLAND_VALVE CUT at the 30 s limit");
   if (loadHighland.takeTrip())  Serial.println("HIGHLAND_VALVE CUT at the 30 s limit");
   if (loadWaterPump.takeTrip()) Serial.println("WATER_PUMP CUT at the 30 s limit");
@@ -668,8 +671,10 @@ void loop() {
 #if !SIMULATE_SENSORS
   {
     bool blocked[R_COUNT] = {
-      !waterReservoirSafe || lowlandCapHistory.mechanicalLock  || !lowlandReading.valid  || !lowlandReading.soilValid,
-      !waterReservoirSafe || highlandCapHistory.mechanicalLock || !highlandReading.valid || !highlandReading.soilValid,
+      !waterReservoirSafe || lowlandCapHistory.mechanicalLock  || !lowlandReading.valid  || !lowlandReading.soilValid
+        || !pumpShare.freeFor(lowlandState.finalActive, highlandState.finalActive),
+      !waterReservoirSafe || highlandCapHistory.mechanicalLock || !highlandReading.valid || !highlandReading.soilValid
+        || !pumpShare.freeFor(highlandState.finalActive, lowlandState.finalActive),
       fertLocked,
       !waterReservoirSafe || mistCheck.f.locked
     };

@@ -25,13 +25,36 @@ inline void endPulse(IrrigationCause& cause, ZoneState& state, ZoneRest& rest, u
   cause        = NONE;
 }
 
+// Both valves feed from one pump, and the pump is cut at 30 s. So only one zone
+// waters at a time, with the pump off for a moment before the other one starts.
+#define PUMP_GAP_MS 2000UL   // provisional
+
+struct PumpShare {
+  bool          on    = false;   // the pump output after the last pass
+  bool          ran   = false;   // it has run since boot
+  unsigned long offMs = 0;
+
+  // Call with the pump output after every pass.
+  void note(bool pumpOn) {
+    if (on && !pumpOn) { offMs = millis(); ran = true; }
+    on = pumpOn;
+  }
+  // May a zone start? `otherOpen` = the other zone's valve is wanted on.
+  bool freeFor(bool selfOpen, bool otherOpen) const {
+    if (otherOpen) return false;
+    if (selfOpen)  return true;
+    return !on && (!ran || millis() - offMs >= PUMP_GAP_MS);
+  }
+};
+
 void evaluateZone(ZoneState& state, const ZoneReading& reading,
                    const ZoneThresholds& t, float vpdKpa,
                    IrrigationCause& latchedCause,
                    WaterBudget& budget, float waterLimit,
                    EmergencyCapHistory& capHistory,
                    ZoneRest& rest,
-                   bool waterSafe) {
+                   bool waterSafe,
+                   bool pumpFree = true) {   // false = the other zone has the pump
 
   unsigned long now = millis();
   if (rest.ms && now - rest.startMs >= rest.ms) rest.ms = 0;   // rest over (safe across millis() wrap)
@@ -71,7 +94,7 @@ void evaluateZone(ZoneState& state, const ZoneReading& reading,
     // Stop always wins for AUTO, regardless of VPD.
     endPulse(latchedCause, state, rest, now);
   }
-  else {
+  else if (pumpFree || state.autoActive) {   // a waiting zone latches nothing; it is checked again later
     // A rest blocks every fresh start, except an Emergency during a Normal rest.
     // A pulse already running is not affected by VPD (start gate only).
     bool emergency = sm <= t.smEmergency;
@@ -83,6 +106,8 @@ void evaluateZone(ZoneState& state, const ZoneReading& reading,
     }
     state.autoActive = latchedCause != NONE;
   }
+
+  if (!pumpFree && !state.finalActive) state.manualOverride = false;   // manual run refused while waiting
 
   bool wasOpen       = state.finalActive;
   // Q4: manual override intentionally bypasses Stop AND rest — a
