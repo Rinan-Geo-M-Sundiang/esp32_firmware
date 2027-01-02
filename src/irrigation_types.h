@@ -61,10 +61,9 @@ struct ZoneState {
   bool sensorFault    = false;
 };
 
-// Old mechanical lock (2nd capped Emergency pulse in 6 h); the failure check replaces it.
+// Irrigation lock of one zone. failure_check.h decides it.
 struct EmergencyCapHistory {
-  unsigned long escalationWindowStartMs = 0;  // 0 = no event pending in the 6-hr window
-  bool          mechanicalLock          = false; // true = locked, dashboard-clear required
+  bool mechanicalLock = false;   // true = locked until Clear fault
 };
 
 // Rest after an auto irrigation pulse (core 2). RAM only: a reboot ends it.
@@ -80,16 +79,14 @@ struct ZoneRest {
 // twice; do not add new reads of this macro.
 #define VPD_START_GATE 0.6f  // kPa — former shared gate, both crops
 
-// ── TESTING_FAST_TIMERS: shrinks the rests and the lock window to seconds for
+// ── TESTING_FAST_TIMERS: shrinks the rests to seconds for
 // simulator testing. Do not define it on real hardware. ──────────────────────
 #ifdef TESTING_FAST_TIMERS
   #define REST_EMERGENCY_MS                 (20UL * 1000UL)
   #define REST_NORMAL_MS                    (15UL * 1000UL)
-  #define CAPPED_EMERGENCY_REPEAT_WINDOW_MS (2UL * 60UL * 1000UL)
 #else
   #define REST_EMERGENCY_MS                 (30UL * 60UL * 1000UL)
   #define REST_NORMAL_MS                    (10UL * 60UL * 1000UL)
-  #define CAPPED_EMERGENCY_REPEAT_WINDOW_MS (6UL * 60UL * 60UL * 1000UL)
 #endif
 
 // ── Finalized per-crop thresholds (lowland = tomato + eggplant, shared

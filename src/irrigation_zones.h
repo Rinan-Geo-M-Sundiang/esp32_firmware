@@ -98,24 +98,7 @@ void evaluateZone(ZoneState& state, const ZoneReading& reading,
     state.manualOverride = false;  // cap wins over override too — clear it
                                     // so the valve doesn't reopen next tick.
 
-    if (latchedCause == EMERGENCY) {
-      if (capHistory.escalationWindowStartMs != 0 &&
-          (now - capHistory.escalationWindowStartMs) <= CAPPED_EMERGENCY_REPEAT_WINDOW_MS) {
-        capHistory.mechanicalLock = true;   // 2nd capped event within 6 hr -> escalate
-      } else {
-        capHistory.escalationWindowStartMs = now;  // this is the 1st event in a fresh window
-      }
-    }
-
     endPulse(latchedCause, state, rest, now);   // manual-only runs have no cause, so no rest
-  }
-
-  // Escalation-window expiry: if 6 hours pass with no repeat, forget the
-  // 1st event.
-  if (!capHistory.mechanicalLock &&
-      capHistory.escalationWindowStartMs != 0 &&
-      (now - capHistory.escalationWindowStartMs) > CAPPED_EMERGENCY_REPEAT_WINDOW_MS) {
-    capHistory.escalationWindowStartMs = 0;
   }
 }
 

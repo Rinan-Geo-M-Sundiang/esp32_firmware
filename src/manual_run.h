@@ -101,6 +101,8 @@ struct ManualControl {
   unsigned long lastPollMs  = 0;
   bool          polled      = false;   // the first pass polls at once
   unsigned long lastWriteMs = 0;
+  String        control;               // last `control` object read, for the clear-fault flags
+  bool          controlNew  = false;
 
   static const char* name(int i) {
     static const char* n[R_COUNT] = { "relay_lowland", "relay_highland", "relay_fert", "relay_mist" };
@@ -138,6 +140,8 @@ struct ManualControl {
       lastPollMs = nowMs;
       String payload;
       if (db.get("control", payload)) {
+        control = payload;
+        controlNew = true;
         for (int i = 0; i < R_COUNT; i++) {
           RunEvent e = run[i].onCommand(parseRelayCmd(payload, name(i)), epochMs, nowMs, blocked[i]);
           if (e == RUN_STARTED)             Serial.printf("MANUAL %s ON for %lu s\n", name(i), run[i].durMs / 1000UL);

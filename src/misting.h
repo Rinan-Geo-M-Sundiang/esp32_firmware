@@ -70,10 +70,10 @@ public:
   // auto only; manual override still works. An auto run lasts up to
   // MIST_RUN_MS and is followed by a rest, however it ended. Manual runs
   // ignore the rest and do not start one.
-  void update(Pump& pump, const ZoneReading& r, bool waterSafe) {
-    if (!waterSafe) pump.overrideActive = false;
+  void update(Pump& pump, const ZoneReading& r, bool waterSafe, bool locked = false) {
+    if (!waterSafe || locked) pump.overrideActive = false;
     unsigned long now  = millis();
-    bool          want = decide(r, waterSafe);
+    bool          want = !locked && decide(r, waterSafe);
     if (_resting && now - _sinceMs >= MIST_REST_MS) _resting = false;
     if (_running && (!want || now - _sinceMs >= MIST_RUN_MS)) {
       _running = false;
@@ -85,6 +85,9 @@ public:
     }
     pump.update(_running);
   }
+
+  bool autoRunning() const { return _running; }
+  bool restOver()    const { return !_resting; }
 
 private:
   MistConfig    _cfg;

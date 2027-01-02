@@ -32,6 +32,7 @@
 #include "reservoir.h"
 #include "soil.h"
 #include "humidity_cal.h"
+#include "failure_check.h"
 
 // ─── Pin definitions (original wiring) ──────────────────────────────────────
 // DHT22 sensors
@@ -149,6 +150,13 @@ ZoneRest highlandRest;
 
 WaterBudget lowlandBudget;
 WaterBudget highlandBudget;
+
+// Failure check (failure_check.h): owns the irrigation and misting locks.
+ZoneCheck lowlandCheck;
+ZoneCheck highlandCheck;
+MistCheck mistCheck;
+
+unsigned long epochSeconds() { return (unsigned long)(firebaseEpochMs() / 1000ULL); }
 
 // Manual runs from the dashboard (control/relay_*, _seconds, _at) — see manual_run.h.
 ManualControl manual;
@@ -365,13 +373,13 @@ void handleSimSerial() {
   } else if (tok[0] == "RESET" && nTok >= 2) {
     tok[1].toUpperCase();
     if (tok[1] == "L") {
-      lowlandCapHistory = EmergencyCapHistory{};
+      lowlandCheck.clear(); lowlandCheck.f.save("low");
       lowlandRest = ZoneRest{};
-      Serial.println("SIM: lowland cap history / mechanical lock cleared");
+      Serial.println("SIM: lowland irrigation lock cleared");
     } else if (tok[1] == "H") {
-      highlandCapHistory = EmergencyCapHistory{};
+      highlandCheck.clear(); highlandCheck.f.save("high");
       highlandRest = ZoneRest{};
-      Serial.println("SIM: highland cap history / mechanical lock cleared");
+      Serial.println("SIM: highland irrigation lock cleared");
     }
   } else {
     Serial.println("SIM: unrecognized command. Use: L/H <temp> <hum> <soilRaw> | FAIL <1-3> | OVR L/H/F/M <0|1> | WATER <0|1> | LEVEL W/F <pct> | MIST <tempOn> <humidityOn> | RESET L/H");
@@ -390,6 +398,59 @@ void buildZoneReadings() {
   highlandReading = zoneFrom(highlandReading, highland, 1);
 }
 
+// One sample per sensor read.
+void sampleChecks() {
+  lowlandCheck.sample(lowlandReading.moisture,   lowlandReading.valid  && lowlandReading.soilValid);
+  highlandCheck.sample(highlandReading.moisture, highlandReading.valid && highlandReading.soilValid);
+  mistCheck.sample(highlandReading.humidity, highlandReading.temperature, highlandReading.valid);
+}
+
+void checkZone(ZoneCheck& chk, const char* key, IrrigationCause cause, const ZoneState& st,
+               const ZoneReading& r, const ZoneThresholds& t, const ZoneRest& rest) {
+  if (chk.update(cause, r.moisture, t.smStop, r.valid && r.soilValid, waterReservoirSafe,
+                 st.manualOverride, rest.ms == 0, epochSeconds())) {
+    chk.f.save(key);
+    Serial.printf("CHECK %s  emergency=%d normal=%d%s\n", key, chk.f.failA, chk.f.failB,
+                  chk.f.locked ? "  LOCKED" : "");
+  }
+}
+
+#if !SIMULATE_SENSORS
+// Clear fault flags, then status/faults. At most one write per call.
+void serviceFaults() {
+  struct Item { const char* flag; const char* status; const char* key; FaultState* f; };
+  Item items[3] = {
+    { "clear_fault_lowland",  "status/faults/lowland",  "low",  &lowlandCheck.f },
+    { "clear_fault_highland", "status/faults/highland", "high", &highlandCheck.f },
+    { "clear_fault_mist",     "status/faults/misting",  "mist", &mistCheck.f },
+  };
+  if (manual.controlNew) {
+    for (int i = 0; i < 3; i++) {
+      if (!JsonField::asBool(manual.control, items[i].flag, false)) continue;
+      if (i == 0) lowlandCheck.clear(); else if (i == 1) highlandCheck.clear(); else mistCheck.clear();
+      items[i].f->save(items[i].key);
+      Serial.printf("CHECK %s cleared from the dashboard\n", items[i].key);
+      char path[40];
+      snprintf(path, sizeof(path), "control/%s", items[i].flag);
+      rtdb.put(path, "false");   // if this fails the flag is read and cleared again
+      manual.controlNew = false;
+      return;
+    }
+    manual.controlNew = false;
+  }
+  static unsigned long lastTry = 0;
+  if (millis() - lastTry < 2000UL) return;
+  for (int i = 0; i < 3; i++) {
+    if (!items[i].f->dirty) continue;
+    lastTry = millis();
+    char body[80];
+    items[i].f->json(body, sizeof(body));
+    if (rtdb.put(items[i].status, body)) items[i].f->dirty = false;
+    return;
+  }
+}
+#endif
+
 // ─── updateIrrigation() — the finalized call site from the design doc ──────
 void updateIrrigation() {
   // A manual run is on while the unit's own timer for it is running (manual_run.h).
@@ -402,12 +463,18 @@ void updateIrrigation() {
   float lowlandVpd  = computeVPD(lowlandReading.temperature,  lowlandReading.humidity);
   float highlandVpd = computeVPD(highlandReading.temperature, highlandReading.humidity);
 
+  lowlandCapHistory.mechanicalLock  = lowlandCheck.f.locked;
+  highlandCapHistory.mechanicalLock = highlandCheck.f.locked;
+
   evaluateZone(lowlandState,  lowlandReading,  lowlandThreshCfg.value(),  lowlandVpd,
                lowlandCause,  lowlandBudget,  WATER_LIMIT_LOWLAND,
                lowlandCapHistory,  lowlandRest, waterReservoirSafe);
   evaluateZone(highlandState, highlandReading, highlandThreshCfg.value(), highlandVpd,
                highlandCause, highlandBudget, WATER_LIMIT_HIGHLAND,
                highlandCapHistory, highlandRest, waterReservoirSafe);
+
+  checkZone(lowlandCheck,  "low",  lowlandCause,  lowlandState,  lowlandReading,  lowlandThreshCfg.value(),  lowlandRest);
+  checkZone(highlandCheck, "high", highlandCause, highlandState, highlandReading, highlandThreshCfg.value(), highlandRest);
 
   manual.sync(R_LOWLAND,  lowlandState.manualOverride);
   manual.sync(R_HIGHLAND, highlandState.manualOverride);
@@ -433,6 +500,9 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println("\n=== Guarden booting ===");
+  lowlandCheck.f.load("low");      // locks survive a reboot
+  highlandCheck.f.load("high");
+  mistCheck.f.load("mist");
 
   loadWaterPump.begin();   // all outputs off on boot
   loadLowland.begin();
@@ -461,6 +531,7 @@ void setup() {
   Serial.println("Initial sensor read...");
   readSensors();
   buildZoneReadings();
+  sampleChecks();
 
   uploaderBegin();
 
@@ -539,6 +610,7 @@ void loop() {
     lastSensorRead = millis();
     readSensors();
     buildZoneReadings();
+    sampleChecks();
   }
 
   // 2b. Read both tanks (every 5s) BEFORE irrigation, so the lock is current this pass.
@@ -579,7 +651,15 @@ void loop() {
   pumpFertilizer.update(fertAuto, schedLeftMs, manualLeftMs);
 
   // 5b. Drive the misting pump every loop (highland sensor, water-safe lock).
-  mistingCtrl.update(pumpMist, highlandReading, waterReservoirSafe);
+  mistingCtrl.update(pumpMist, highlandReading, waterReservoirSafe, mistCheck.f.locked);
+  if (mistCheck.update(mistingCtrl.autoRunning(),
+                       highlandReading.humidity    <= mistingCtrl.config().humidityOn,
+                       highlandReading.temperature >= mistingCtrl.config().tempOn,
+                       highlandReading.valid, waterReservoirSafe, pumpMist.overrideActive,
+                       mistingCtrl.restOver(), epochSeconds())) {
+    mistCheck.f.save("mist");
+    Serial.printf("CHECK mist  failures=%d%s\n", mistCheck.f.failA, mistCheck.f.locked ? "  LOCKED" : "");
+  }
   manual.sync(R_FERT, pumpFertilizer.overrideActive);   // a lock or low tank ended the run
   manual.sync(R_MIST, pumpMist.overrideActive);
 
@@ -591,9 +671,10 @@ void loop() {
       !waterReservoirSafe || lowlandCapHistory.mechanicalLock  || !lowlandReading.valid  || !lowlandReading.soilValid,
       !waterReservoirSafe || highlandCapHistory.mechanicalLock || !highlandReading.valid || !highlandReading.soilValid,
       fertLocked,
-      !waterReservoirSafe
+      !waterReservoirSafe || mistCheck.f.locked
     };
     manual.service(rtdb, millis(), firebaseEpochMs(), blocked);
+    serviceFaults();
   }
 #endif
 
